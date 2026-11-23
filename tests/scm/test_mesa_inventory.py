@@ -17,7 +17,8 @@ from app.models.scm_inventory_kg import (
 from app.models.scm_inventory import ScmUbicacionInventario
 from app.models.scm_mesa_inventory import (
     ScmMesaInventarioManga, ScmMesaInventarioMovimiento,
-    ScmMesaInventarioPesaje, ScmMesaInventarioRevision,
+    ScmMesaInventarioNoHabida, ScmMesaInventarioPesaje,
+    ScmMesaInventarioRevision, ScmMesaInventarioSesion,
 )
 from app.models.trabajador import RolOperativo, Trabajador
 from app.services.scm_mesa_inventory import dispatch, vista_state, vista_state_revision
@@ -74,6 +75,24 @@ def _close_full_walk(actor_id, existing=()):
             continue
         opened, _ = _call(actor_id, "POST", "/sesiones", {"zona": zone, "clave": f"walk-{index}-{uuid.uuid4().hex[:8]}"})
         _call(actor_id, "POST", f"/sesiones/{opened['id']}/cerrar", {"cobertura": True})
+
+
+def _legacy_no_habida(session_id, code, actor_id):
+    """Seed the pre-session-review no-habida shape used by legacy tests.
+
+    New named closes that carry ``marcar_no_habidas`` create a review request
+    automatically.  These three tests exercise the historical single-manga
+    review endpoint, so their fixture deliberately inserts only the old
+    no-habida row after an observation-only close.  This keeps the runtime
+    compatibility rule under test without manufacturing a request row.
+    """
+    session_obj = db.session.get(ScmMesaInventarioSesion, uuid.UUID(str(session_id)))
+    manga = db.session.query(ScmMesaInventarioManga).filter_by(codigo=code).one()
+    assert session_obj is not None
+    db.session.add(ScmMesaInventarioNoHabida(
+        sesion_id=session_obj.id, manga_id=manga.id, actor_id=actor_id,
+    ))
+    db.session.commit()
 
 
 def test_state_requires_view_capability(app):
@@ -197,9 +216,9 @@ def test_faltante_and_reappearance_project_one_negative_and_one_new_positive(app
             })
             _call(actor_id, "POST", f"/sesiones/{named['id']}/cerrar", {
                 "cobertura": True,
-                "marcar_no_habidas": index == len(zones) - 1,
-                "no_habidas": [code] if index == len(zones) - 1 else [],
             })
+            if index == len(zones) - 1:
+                _legacy_no_habida(named["id"], code, actor_id)
         review, _ = _call(actor_id, "POST", "/revision", {"codigo": code, "cobertura": True, "movimientos_revisados": True, "busqueda": True})
         with pytest.raises(ScmServiceError) as error:
             _call(actor_id, "POST", "/faltantes", {
@@ -261,9 +280,9 @@ def test_second_review_cycle_after_hallazgo_keeps_prior_invalidated_token(app, m
                 })
                 _call(actor_id, "POST", f"/sesiones/{opened['id']}/cerrar", {
                     "cobertura": True,
-                    "marcar_no_habidas": index == len(zones) - 1,
-                    "no_habidas": [code] if index == len(zones) - 1 else [],
                 })
+                if index == len(zones) - 1:
+                    _legacy_no_habida(opened["id"], code, actor_id)
 
         mark_missing("cycle-one")
         first, _ = _call(actor_id, "POST", "/revision", {
@@ -348,9 +367,9 @@ def test_revision_queue_only_contains_current_no_habidas_and_discards_later_hall
             })
             _call(actor_id, "POST", f"/sesiones/{named['id']}/cerrar", {
                 "cobertura": True,
-                "marcar_no_habidas": index == len(zones) - 1,
-                "no_habidas": [code] if index == len(zones) - 1 else [],
             })
+            if index == len(zones) - 1:
+                _legacy_no_habida(named["id"], code, actor_id)
 
         # A later observation makes the historical missing mark stale; it
         # must remain in history but must not be actionable.
