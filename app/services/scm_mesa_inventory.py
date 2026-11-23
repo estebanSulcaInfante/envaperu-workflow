@@ -32,6 +32,7 @@ from app.models.scm_inventory_kg import (
     ScmRetiroArmadoKg,
     ScmRetiroArmadoKgItem,
     ScmSaldoInventarioKg,
+    ScmMedicionUnidadKg,
 )
 from app.models.scm_mesa_inventory import (
     ScmMesaInventarioCampana,
@@ -45,7 +46,8 @@ from app.models.scm_mesa_inventory import (
     ScmMesaInventarioSolicitud,
     ScmMesaInventarioNoHabida,
 )
-from app.models.scm_ot import ScmEtiquetaManga
+from app.models.scm_ot import ScmCorreccionPesajeManga, ScmEtiquetaManga, ScmPesajeManga
+from app.models.scm_mesa_returns import ScmMesaRetornoUnion
 from app.models.scm_auditoria import ScmOperacion
 from app.services.scm_service_support import (
     ScmServiceError, acquire_kg_productive_write_lock, load_actor, load_actor_any, required_text,
@@ -1287,10 +1289,18 @@ def _revision_evidence(session, count, *, lock=False):
     manga_ids = {m.id: m.codigo for m in mangas.values()}
     unit_ids = [u.id for u in units.values()]
     exists_query = select(ScmExistenciaMangaKg).where(ScmExistenciaMangaKg.unidad_fisica_kg_id.in_(unit_ids),
-        ScmExistenciaMangaKg.estado_logistico != "REVERSADA").order_by(ScmExistenciaMangaKg.id)
+        ScmExistenciaMangaKg.estado_logistico != "REVERSADA").order_by(ScmExistenciaMangaKg.recibida_at.desc(), ScmExistenciaMangaKg.id.desc())
     if lock:
         exists_query = exists_query.with_for_update().execution_options(populate_existing=True)
-    existences = {e.unidad_fisica_kg_id: e for e in session.scalars(exists_query)}
+    existence_rows = list(session.scalars(exists_query))
+    existences_by_id = {e.id: e for e in existence_rows}
+    existences = {}
+    for unit in units.values():
+        selected = existences_by_id.get(unit.recepcion_vigente_id) if unit.recepcion_vigente_id else None
+        if selected is None:
+            selected = next((row for row in existence_rows if row.unidad_fisica_kg_id == unit.id), None)
+        if selected is not None:
+            existences[unit.id] = selected
     balance_ids = {e.saldo_id for e in existences.values()}
     balance_query = select(ScmSaldoInventarioKg).where(ScmSaldoInventarioKg.id.in_(balance_ids)).order_by(ScmSaldoInventarioKg.id)
     if lock:
@@ -1313,6 +1323,61 @@ def _revision_evidence(session, count, *, lock=False):
         ScmReservaUnidadKg.unidad_id.in_(unit_ids), ScmReservaUnidadKg.estado == "ACTIVA")))
     custody = set(session.scalars(select(ScmRetiroArmadoKgItem.unidad_id).join(ScmRetiroArmadoKg).where(
         ScmRetiroArmadoKgItem.unidad_id.in_(unit_ids), ScmRetiroArmadoKg.estado.in_(("ABIERTO", "CONCILIACION_PENDIENTE")))))
+    mesa_measurements = {}
+    mesa_ids = [m.id for m in mangas.values()]
+    if mesa_ids:
+        for measurement in session.scalars(select(ScmMesaInventarioPesaje).where(
+            ScmMesaInventarioPesaje.manga_id.in_(mesa_ids),
+        ).order_by(ScmMesaInventarioPesaje.manga_id,
+                   ScmMesaInventarioPesaje.created_at.desc(),
+                   ScmMesaInventarioPesaje.id.desc())):
+            mesa_measurements.setdefault(measurement.manga_id, measurement)
+    production_measurements = {}
+    production_by_public_id = {}
+    production_corrections = {}
+    production_ids = [existence.manga_id for existence in existences.values() if existence.manga_id is not None]
+    if production_ids:
+        for measurement in session.scalars(select(ScmPesajeManga).where(
+            ScmPesajeManga.manga_id.in_(production_ids), ScmPesajeManga.estado == "VIGENTE",
+        ).order_by(ScmPesajeManga.manga_id,
+                   ScmPesajeManga.pesada_at.desc(),
+                   ScmPesajeManga.id.desc())):
+            production_measurements.setdefault(measurement.manga_id, measurement)
+            production_by_public_id[measurement.public_id] = measurement
+    exact_production_ids = {existence.pesaje_public_id for existence in existences.values() if existence.pesaje_public_id is not None}
+    if exact_production_ids:
+        for measurement in session.scalars(select(ScmPesajeManga).where(
+            ScmPesajeManga.public_id.in_(exact_production_ids), ScmPesajeManga.estado == "VIGENTE",
+        )):
+            production_by_public_id[measurement.public_id] = measurement
+    production_measurement_ids = {measurement.id for measurement in production_by_public_id.values()} | {
+        measurement.id for measurement in production_measurements.values()
+    }
+    if production_measurement_ids:
+        for correction in session.scalars(select(ScmCorreccionPesajeManga).where(
+            ScmCorreccionPesajeManga.pesaje_id.in_(production_measurement_ids),
+            ScmCorreccionPesajeManga.estado == "APLICADA",
+        ).order_by(ScmCorreccionPesajeManga.id)):
+            # The latest applied correction is the effective production source.
+            production_corrections[correction.pesaje_id] = correction.result_projection_json or {}
+    current_measurements = {}
+    current_measurement_ids = {u.medicion_vigente_id for u in units.values() if u.medicion_vigente_id is not None}
+    if current_measurement_ids:
+        current_measurements = {
+            measurement.unidad_id: measurement
+            for measurement in session.scalars(select(ScmMedicionUnidadKg).where(
+                ScmMedicionUnidadKg.id.in_(current_measurement_ids),
+            ))
+        }
+    mesa_returns = {}
+    if unit_ids:
+        for receipt in session.scalars(select(ScmMesaRetornoUnion).where(
+            ScmMesaRetornoUnion.unidad_fisica_id.in_(unit_ids),
+            ScmMesaRetornoUnion.estado == "RECIBIDA",
+        ).order_by(ScmMesaRetornoUnion.unidad_fisica_id,
+                   ScmMesaRetornoUnion.updated_at.desc(),
+                   ScmMesaRetornoUnion.id.desc())):
+            mesa_returns.setdefault(receipt.unidad_fisica_id, receipt)
     rows, proposed_by_balance = [], {}
     for code in codes:
         unit, manga = units.get(code), mangas.get(code)
@@ -1331,8 +1396,53 @@ def _revision_evidence(session, count, *, lock=False):
             net = manga.neto_kg if manga else (unit.kg_verificados if unit else None)
         if code in booked:
             net = -Decimal(booked[code]["delta_kg"])
+        mesa_measurement = mesa_measurements.get(manga.id) if manga else None
+        production_measurement = None
+        if existence is not None and existence.pesaje_public_id is not None:
+            production_measurement = production_by_public_id.get(existence.pesaje_public_id)
+        if production_measurement is None and existence is not None and existence.manga_id:
+            production_measurement = production_measurements.get(existence.manga_id)
+        current_measurement = current_measurements.get(unit.id) if unit else None
+        mesa_return = mesa_returns.get(unit.id) if unit else None
+        return_matches_existence = mesa_return is not None and (
+            existence is None or mesa_return.existencia_id == existence.id
+        )
+        if return_matches_existence:
+            measurement_matches_net = net is not None and mesa_return.neto_kg is not None and Decimal(mesa_return.neto_kg) == Decimal(net)
+            gross = mesa_return.bruto_kg if measurement_matches_net else None
+            measurement_source = "MESA_RETORNO" if measurement_matches_net else "MEDICION_DESACTUALIZADA"
+            measurement_id = str(mesa_return.id)
+        elif current_measurement is not None:
+            measurement_matches_net = net is not None and current_measurement.neto_kg is not None and Decimal(current_measurement.neto_kg) == Decimal(net)
+            gross = current_measurement.bruto_kg if measurement_matches_net else None
+            measurement_source = ("MESA" if str(current_measurement.station_id or "").upper().startswith("MESA") else "MEDICION_UNIDAD") if measurement_matches_net else "MEDICION_DESACTUALIZADA"
+            measurement_id = str(current_measurement.id)
+        elif mesa_measurement is not None:
+            measurement_matches_net = net is not None and mesa_measurement.neto_kg is not None and Decimal(mesa_measurement.neto_kg) == Decimal(net)
+            gross = mesa_measurement.bruto_kg if measurement_matches_net else None
+            measurement_source = "MESA_INVENTARIO" if measurement_matches_net else "MEDICION_DESACTUALIZADA"
+            measurement_id = str(mesa_measurement.id)
+        elif production_measurement is not None:
+            projection = production_corrections.get(production_measurement.id) or {}
+            measured_net = projection.get("peso_fisico_neto_kg", production_measurement.peso_fisico_neto_kg)
+            measurement_matches_net = net is not None and measured_net is not None and Decimal(str(measured_net)) == Decimal(net)
+            gross = projection.get("peso_bruto_kg", production_measurement.peso_bruto_kg) if measurement_matches_net else None
+            measurement_source = "PRODUCCION" if measurement_matches_net else "MEDICION_DESACTUALIZADA"
+            measurement_id = str(production_measurement.public_id)
+        elif existence is not None:
+            # Historical receipts preserve a canonical NET but not necessarily
+            # a gross reading. Never manufacture bruto=net for those rows.
+            gross = None
+            measurement_source = "RECEPCION_HISTORICA"
+            measurement_id = None
+        else:
+            gross = None
+            measurement_source = None
+            measurement_id = None
         row = {"codigo": code, "pieza": next(iter(sorted(piece_names)), None), "color": _article_color(article),
-               "estado": state, "neto_kg": _fmt(net), "aprobable": state == "NO_HABIDA" and not blocking,
+               "estado": state, "bruto_kg": _fmt(gross), "neto_kg": _fmt(net),
+               "fuente_medicion": measurement_source, "medicion_id": measurement_id,
+               "aprobable": state == "NO_HABIDA" and not blocking,
                "bloquea_sesion": blocking, "motivo_bloqueo": explanation}
         rows.append(row)
         if row["aprobable"]:
@@ -1377,6 +1487,13 @@ def vista_revision_sesion(session, actor_id, session_id):
     movements = _review_movements(session, proposal)
     if proposal.estado == "APROBADA" and proposal.resultado_aprobado_json is not None:
         rows = copy.deepcopy(proposal.resultado_aprobado_json)
+        # Receipts created before measurement provenance was exposed remain
+        # readable and deterministic; missing historical fields are unknown,
+        # never inferred from NET.
+        for row in rows:
+            row.setdefault("bruto_kg", None)
+            row.setdefault("fuente_medicion", None)
+            row.setdefault("medicion_id", None)
         adjusted = {movement["codigo"] for movement in movements}
         for row in rows:
             if row["codigo"] in adjusted:
@@ -1454,7 +1571,9 @@ def _approve_revision(session, actor_id, session_id, data, operation_id):
     if not isinstance(codigos, list) or any(not isinstance(code, str) or not code.strip() for code in codigos):
         raise ScmServiceError("INVALID_CODES", "codigos debe ser una lista de códigos.", status_code=422)
     codigos = list(dict.fromkeys(code.strip() for code in codigos))
-    reason = _text(data.get("motivo"), "motivo", max_length=240)
+    # The reviewer may leave the note empty.  The persisted request keeps that
+    # omission truthful; Kardex still receives an explicit technical reason.
+    reason = _text(data.get("motivo"), "motivo", max_length=240, required=False)
     op_id, replay, status = _operation(session, operation_id, "POST /inventario/revision/sesiones/aprobar", actor.id, {
         "session_id": str(obj.id), "version_revision": version, "codigos": codigos,
         "motivo": reason, "cobertura": data.get("cobertura"),
@@ -1479,10 +1598,9 @@ def _approve_revision(session, actor_id, session_id, data, operation_id):
     approvable = {row["codigo"] for row in rows if row["aprobable"]}
     if set(codigos) != approvable:
         raise ScmServiceError("REVISION_SCOPE_CHANGED", "La aprobación debe cubrir todas las mangas aprobables de la sesión.", status_code=409, details={"aprobables": sorted(approvable)})
-    if approvable and not all(data.get(flag) is True for flag in ("cobertura", "movimientos_revisados", "busqueda")):
-        raise ScmServiceError("REVIEW_INCOMPLETE", "La revisión requiere cobertura, movimientos y búsqueda dirigida.", status_code=409)
     if approvable:
         _require_movement_gate()
+    movement_reason = reason or "Ajuste de inventario por revisión aprobada de sesión"
     movements = []
     for code in sorted(approvable):
         manga = _manga_by_code(session, code, lock=True, require_inventory=True)
@@ -1492,10 +1610,10 @@ def _approve_revision(session, actor_id, session_id, data, operation_id):
         if existence is None or balance is None or manga.estado != "DISPONIBLE" or manga.neto_kg is None:
             raise ScmServiceError("REVISION_STALE", "La manga ya no tiene saldo canónico elegible.", status_code=409)
         child_operation_id = _revision_child_operation(session, op_id, actor.id, code)
-        canonical, _ = _project_kardex_negative(session, actor_id=actor.id, operation_id=child_operation_id, manga=manga, net=Decimal(manga.neto_kg), reason=reason)
+        canonical, _ = _project_kardex_negative(session, actor_id=actor.id, operation_id=child_operation_id, manga=manga, net=Decimal(manga.neto_kg), reason=movement_reason)
         movement = ScmMesaInventarioMovimiento(
             id=uuid.uuid4(), manga_id=manga.id, tipo="AJUSTE_FALTANTE",
-            delta_kg=-Decimal(manga.neto_kg), motivo=reason, clave=f"{request_obj.id}:{code}",
+            delta_kg=-Decimal(manga.neto_kg), motivo=movement_reason, clave=f"{request_obj.id}:{code}",
             actor_id=actor.id, kardex_movimiento_id=canonical.id, revision_solicitud_id=request_obj.id,
         )
         session.add(movement)

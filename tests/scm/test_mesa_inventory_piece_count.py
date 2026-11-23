@@ -11,9 +11,10 @@ from app.extensions import db
 from app.models.scm_articulos import ScmArticulo
 from app.models.scm_inventory import ScmUbicacionInventario
 from app.models.scm_inventory_operations import ScmAlmacen
-from app.models.scm_inventory_kg import ScmExistenciaMangaKg, ScmMovimientoInventarioKg, ScmSaldoInventarioKg, ScmUnidadFisicaKg
+from app.models.scm_inventory_kg import ScmExistenciaMangaKg, ScmMedicionUnidadKg, ScmMovimientoInventarioKg, ScmSaldoInventarioKg, ScmUnidadFisicaKg
 from app.models.scm_auditoria import ScmOperacion
 from app.models.scm_mesa_inventory import ScmMesaInventarioManga, ScmMesaInventarioMovimiento, ScmMesaInventarioRevisionSolicitud
+from app.models.scm_mesa_returns import ScmMesaRetornoUnion
 from app.models.scm_ot import ScmEtiquetaManga, ScmManga, ScmTrabajoImpresionManga
 from app.models.trabajador import RolOperativo, ScmCapacidad, Trabajador
 from app.services.scm_mesa_inventory import dispatch, vista_state, vista_state_conteo, vista_revision_sesion
@@ -320,6 +321,67 @@ def test_revision_approval_post_mixed_scope_denial_and_idempotent_replay(app, re
             assert error.value.code == "REVISION_NOT_REQUESTED"
         finally:
             os.environ.pop("SCM_MESA_MOVIMIENTOS_HABILITADOS", None)
+
+
+@pytest.mark.parametrize("note", [None, ""], ids=["omitted", "empty"])
+def test_revision_approval_accepts_optional_note_without_manual_attestations(app, review_actors, note):
+    requester, approver = review_actors
+    with app.app_context():
+        measured_unit = ScmUnidadFisicaKg.query.filter_by(codigo="CENTRAL-TAPA-AZUL").one()
+        measurement_operation = ScmOperacion(operation_id=uuid.uuid4(), endpoint="fixture-measurement", actor_id=requester, request_sha256="4" * 64, estado_http=201, response_json={})
+        db.session.add(measurement_operation)
+        db.session.flush()
+        measurement = ScmMedicionUnidadKg(
+            unidad_id=measured_unit.id, intencion="RETORNO", station_id="MESA-TEST",
+            reading_id="CENTRAL-TAPA-AZUL", captured_at_utc=measurement_operation.created_at,
+            modo_lectura="BRUTO_MENOS_TARA_CONFIGURADA", bruto_kg="3.200", tara_kg="0.200", neto_kg="3.000",
+            payload_hash="4" * 64, actor_id=requester, operation_id=measurement_operation.operation_id,
+        )
+        db.session.add(measurement)
+        db.session.flush()
+        measured_unit.medicion_vigente_id = measurement.id
+        returned_unit = ScmUnidadFisicaKg.query.filter_by(codigo="CENTRAL-TAPA-VERDE").one()
+        returned_existence = ScmExistenciaMangaKg.query.filter_by(unidad_fisica_kg_id=returned_unit.id).one()
+        return_operation = ScmOperacion(operation_id=uuid.uuid4(), endpoint="fixture-mesa-return", actor_id=requester, request_sha256="5" * 64, estado_http=201, response_json={})
+        db.session.add(return_operation)
+        db.session.flush()
+        return_movement = ScmMovimientoInventarioKg.query.filter_by(referencia_id="CENTRAL-TAPA-VERDE").order_by(ScmMovimientoInventarioKg.created_at.desc()).first()
+        db.session.add(ScmMesaRetornoUnion(
+            codigo="CENTRAL-TAPA-VERDE", ciclo=1, articulo_scm_id=returned_unit.articulo_scm_id,
+            zona_hallazgo=ZONE, estado="RECIBIDA", unidad_fisica_id=returned_unit.id,
+            bruto_kg="2.100", tara_kg="0.100", neto_kg="2.000", station_id="MESA-RETORNO",
+            actor_id=requester, operation_id=return_operation.operation_id,
+            existencia_id=returned_existence.id,
+            movimiento_id=return_movement.id if return_movement else None,
+        ))
+        db.session.commit()
+        opened, _ = call(requester, "POST", "/sesiones", {"nombre": "Nota opcional", "piezas": ["Tapa"], "zona": ZONE, "clave": "approve-optional-note"})
+        found, missing = "CENTRAL-TAPA-VERDE", "CENTRAL-TAPA-AZUL"
+        call(requester, "POST", f"/sesiones/{opened['id']}/lecturas", {"codigo": found, "zona": ZONE})
+        call(requester, "POST", f"/sesiones/{opened['id']}/cerrar", {"marcar_no_habidas": True, "no_habidas": [missing], "cobertura": True})
+        _coverage_closes(requester, ["Tapa"], [OTHER_ZONE, "Z-ALMACEN-LLANTAS-3P", "Z-ALMACEN-ARMADO-4P"], prefix="approve-optional-cover")
+        detail = vista_revision_sesion(db.session, approver, opened["id"])
+        missing_row = next(row for row in detail["mangas"] if row["codigo"] == missing)
+        assert {"bruto_kg", "neto_kg", "fuente_medicion"} <= missing_row.keys()
+        assert missing_row["bruto_kg"] == "3.200" and missing_row["neto_kg"] == "3.000"
+        assert missing_row["fuente_medicion"] == "MESA"
+        returned_row = next(row for row in detail["mangas"] if row["codigo"] == found)
+        assert returned_row["bruto_kg"] == "2.100" and returned_row["fuente_medicion"] == "MESA_RETORNO"
+        body = {"version_revision": detail["version_revision"], "codigos": [missing]}
+        if note is not None:
+            body["motivo"] = note
+        import os
+        os.environ["SCM_MESA_MOVIMIENTOS_HABILITADOS"] = "1"
+        try:
+            receipt, status = call(approver, "POST", f"/revision/sesiones/{opened['id']}/aprobar", body)
+        finally:
+            os.environ.pop("SCM_MESA_MOVIMIENTOS_HABILITADOS", None)
+        assert status == 201 and len(receipt["movimientos"]) == 1
+        movement = ScmMesaInventarioMovimiento.query.one()
+        assert movement.motivo == "Ajuste de inventario por revisión aprobada de sesión"
+        request = ScmMesaInventarioRevisionSolicitud.query.filter_by(sesion_id=uuid.UUID(opened["id"])).one()
+        assert request.motivo is None
+        assert request.cobertura is False and request.movimientos_revisados is False and request.busqueda is False
 
 
 def test_revision_approval_post_zero_kg_works_with_gate_off(app, review_actors):
