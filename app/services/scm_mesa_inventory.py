@@ -1380,7 +1380,12 @@ def _revision_evidence(session, count, *, lock=False):
         for unit_id, existence in existences.items():
             movement = ingress_movements.get(existence.movimiento_ingreso_id)
             linked = controls_by_public.get(str(movement.referencia_id)) if movement and movement.referencia_id else None
-            if linked is not None:
+            linked_matches = linked is not None and linked.manga_id == existence.manga_id and (
+                linked.peso_neto_kg is not None and existence.peso_neto_snapshot_kg is not None
+                and Decimal(linked.peso_neto_kg) == Decimal(existence.peso_neto_snapshot_kg)
+                and linked.pesado_at == existence.pesada_at_snapshot
+            )
+            if linked_matches:
                 control_measurements[unit_id] = linked
                 continue
             candidates = controls_by_manga.get(existence.manga_id, ())
