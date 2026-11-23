@@ -1325,10 +1325,16 @@ def _request_revision(session, actor_id, session_obj, operation_id):
     if existing is not None:
         return existing
     session.flush()
-    evidence_fingerprint = _revision_fingerprint(session, session_obj)
+    evidence_reader = globals().get("_revision_evidence")
+    if evidence_reader is not None:
+        _summary, _rows, evidence_fingerprint = evidence_reader(session, session_obj, lock=True)
+    else:
+        evidence_fingerprint = _revision_fingerprint(session, session_obj)
     request_obj = ScmMesaInventarioRevisionSolicitud(
         id=uuid.uuid4(), sesion_id=session_obj.id, solicitada_por_id=actor_id,
-        version_revision=_revision_version_from_fingerprint(evidence_fingerprint),
+        # This is the internal refresh counter.  The public optimistic
+        # concurrency token is the full SHA-256 evidence_fingerprint.
+        version_revision=1,
         evidence_fingerprint=evidence_fingerprint,
         operation_id=operation_id,
     )
@@ -1360,10 +1366,13 @@ def _approve_revision(session, actor_id, session_id, data, operation_id):
         raise ScmServiceError("REVISION_NOT_REQUESTED", "La sesión no tiene una revisión pendiente de aprobación.", status_code=409)
     if request_obj.solicitada_por_id == actor.id:
         raise ScmServiceError("APPROVER_MUST_DIFFER", "La aprobación requiere un actor distinto del solicitante.", status_code=403)
+    version = data.get("version_revision")
+    if not isinstance(version, str) or len(version) != 64:
+        raise ScmServiceError("REVISION_VERSION_REQUIRED", "version_revision debe ser la firma SHA-256 del detalle.", status_code=422)
     try:
-        version = int(data.get("version_revision"))
-    except (TypeError, ValueError) as exc:
-        raise ScmServiceError("REVISION_VERSION_REQUIRED", "version_revision es obligatorio.", status_code=422) from exc
+        int(version, 16)
+    except ValueError as exc:
+        raise ScmServiceError("REVISION_VERSION_REQUIRED", "version_revision debe ser hexadecimal.", status_code=422) from exc
     codigos = data.get("codigos")
     if not isinstance(codigos, list) or any(not isinstance(code, str) or not code.strip() for code in codigos):
         raise ScmServiceError("INVALID_CODES", "codigos debe ser una lista de códigos.", status_code=422)
@@ -1378,14 +1387,20 @@ def _approve_revision(session, actor_id, session_id, data, operation_id):
         return replay, status
     if request_obj.estado != "SOLICITADA":
         raise ScmServiceError("REVISION_NOT_REQUESTED", "La sesión no tiene una revisión pendiente de aprobación.", status_code=409)
-    current_fingerprint = _revision_fingerprint(session, obj)
-    expected_version = request_obj.version_revision if current_fingerprint == request_obj.evidence_fingerprint else _revision_version_from_fingerprint(current_fingerprint)
-    if version != expected_version:
+    evidence_reader = globals().get("_revision_evidence")
+    if evidence_reader is not None:
+        _summary, rows, current_fingerprint = evidence_reader(session, obj, lock=True)
+    else:
+        _summary, rows = _revision_session_payload(session, obj)
+        current_fingerprint = _revision_fingerprint(session, obj)
+    if version != current_fingerprint:
         raise ScmServiceError("REVISION_STALE", "La revisión cambió desde la consulta; vuelve a cargar el detalle.", status_code=409)
     if current_fingerprint != request_obj.evidence_fingerprint:
-        request_obj.version_revision = expected_version
+        request_obj.version_revision += 1
         request_obj.evidence_fingerprint = current_fingerprint
-    _summary, rows = _revision_session_payload(session, obj)
+    blocked_rows = [row for row in rows if row.get("bloquea_sesion")]
+    if blocked_rows:
+        raise ScmServiceError("REVIEW_BLOCKED", "La sesión conserva evidencia bloqueante; no se puede confirmar parcialmente.", status_code=409, details={"codigos": [row.get("codigo") for row in blocked_rows]})
     blocked_absences = [row["codigo"] for row in rows if row["estado"] == "NO_HABIDA" and not row["aprobable"]]
     if blocked_absences:
         raise ScmServiceError("REVIEW_COVERAGE_INCOMPLETE", "La sesión conserva mangas no habidas sin cobertura completa.", status_code=409, details={"codigos": blocked_absences})
