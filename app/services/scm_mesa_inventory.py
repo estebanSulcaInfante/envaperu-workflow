@@ -46,7 +46,7 @@ from app.models.scm_mesa_inventory import (
     ScmMesaInventarioSolicitud,
     ScmMesaInventarioNoHabida,
 )
-from app.models.scm_ot import ScmCorreccionPesajeManga, ScmEtiquetaManga, ScmPesajeManga
+from app.models.scm_ot import ScmControlPesoManga, ScmCorreccionPesajeManga, ScmEtiquetaManga, ScmPesajeManga
 from app.models.scm_mesa_returns import ScmMesaRetornoUnion
 from app.models.scm_auditoria import ScmOperacion
 from app.services.scm_service_support import (
@@ -1335,6 +1335,7 @@ def _revision_evidence(session, count, *, lock=False):
     production_measurements = {}
     production_by_public_id = {}
     production_corrections = {}
+    control_measurements = {}
     production_ids = [existence.manga_id for existence in existences.values() if existence.manga_id is not None]
     if production_ids:
         for measurement in session.scalars(select(ScmPesajeManga).where(
@@ -1360,6 +1361,35 @@ def _revision_evidence(session, count, *, lock=False):
         ).order_by(ScmCorreccionPesajeManga.id)):
             # The latest applied correction is the effective production source.
             production_corrections[correction.pesaje_id] = correction.result_projection_json or {}
+    if production_ids:
+        controls = list(session.scalars(select(ScmControlPesoManga).where(
+            ScmControlPesoManga.manga_id.in_(production_ids),
+            ScmControlPesoManga.unidad_evidencia == "KG",
+        ).order_by(ScmControlPesoManga.manga_id,
+                   ScmControlPesoManga.pesado_at.desc(),
+                   ScmControlPesoManga.id.desc())))
+        controls_by_manga = {}
+        controls_by_public = {str(control.public_id): control for control in controls}
+        for control in controls:
+            controls_by_manga.setdefault(control.manga_id, []).append(control)
+        ingress_ids = {existence.movimiento_ingreso_id for existence in existences.values() if existence.movimiento_ingreso_id is not None}
+        ingress_movements = {
+            movement.id: movement
+            for movement in session.scalars(select(ScmMovimientoInventarioKg).where(ScmMovimientoInventarioKg.id.in_(ingress_ids)))
+        } if ingress_ids else {}
+        for unit_id, existence in existences.items():
+            movement = ingress_movements.get(existence.movimiento_ingreso_id)
+            linked = controls_by_public.get(str(movement.referencia_id)) if movement and movement.referencia_id else None
+            if linked is not None:
+                control_measurements[unit_id] = linked
+                continue
+            candidates = controls_by_manga.get(existence.manga_id, ())
+            matching = [control for control in candidates
+                        if control.peso_neto_kg is not None and existence.peso_neto_snapshot_kg is not None
+                        and Decimal(control.peso_neto_kg) == Decimal(existence.peso_neto_snapshot_kg)
+                        and control.pesado_at == existence.pesada_at_snapshot]
+            if len(matching) == 1:
+                control_measurements[unit_id] = matching[0]
     current_measurements = {}
     current_measurement_ids = {u.medicion_vigente_id for u in units.values() if u.medicion_vigente_id is not None}
     if current_measurement_ids:
@@ -1404,41 +1434,18 @@ def _revision_evidence(session, count, *, lock=False):
             production_measurement = production_measurements.get(existence.manga_id)
         current_measurement = current_measurements.get(unit.id) if unit else None
         mesa_return = mesa_returns.get(unit.id) if unit else None
+        control_measurement = control_measurements.get(unit.id) if unit else None
         return_matches_existence = mesa_return is not None and (
             existence is None or mesa_return.existencia_id == existence.id
         )
-        if return_matches_existence:
-            measurement_matches_net = net is not None and mesa_return.neto_kg is not None and Decimal(mesa_return.neto_kg) == Decimal(net)
-            gross = mesa_return.bruto_kg if measurement_matches_net else None
-            measurement_source = "MESA_RETORNO" if measurement_matches_net else "MEDICION_DESACTUALIZADA"
-            measurement_id = str(mesa_return.id)
-        elif current_measurement is not None:
-            measurement_matches_net = net is not None and current_measurement.neto_kg is not None and Decimal(current_measurement.neto_kg) == Decimal(net)
-            gross = current_measurement.bruto_kg if measurement_matches_net else None
-            measurement_source = ("MESA" if str(current_measurement.station_id or "").upper().startswith("MESA") else "MEDICION_UNIDAD") if measurement_matches_net else "MEDICION_DESACTUALIZADA"
-            measurement_id = str(current_measurement.id)
-        elif mesa_measurement is not None:
-            measurement_matches_net = net is not None and mesa_measurement.neto_kg is not None and Decimal(mesa_measurement.neto_kg) == Decimal(net)
-            gross = mesa_measurement.bruto_kg if measurement_matches_net else None
-            measurement_source = "MESA_INVENTARIO" if measurement_matches_net else "MEDICION_DESACTUALIZADA"
-            measurement_id = str(mesa_measurement.id)
-        elif production_measurement is not None:
-            projection = production_corrections.get(production_measurement.id) or {}
-            measured_net = projection.get("peso_fisico_neto_kg", production_measurement.peso_fisico_neto_kg)
-            measurement_matches_net = net is not None and measured_net is not None and Decimal(str(measured_net)) == Decimal(net)
-            gross = projection.get("peso_bruto_kg", production_measurement.peso_bruto_kg) if measurement_matches_net else None
-            measurement_source = "PRODUCCION" if measurement_matches_net else "MEDICION_DESACTUALIZADA"
-            measurement_id = str(production_measurement.public_id)
-        elif existence is not None:
-            # Historical receipts preserve a canonical NET but not necessarily
-            # a gross reading. Never manufacture bruto=net for those rows.
-            gross = None
-            measurement_source = "RECEPCION_HISTORICA"
-            measurement_id = None
-        else:
-            gross = None
-            measurement_source = None
-            measurement_id = None
+        gross, measurement_source, measurement_id = _revision_measurement_values(
+            net=net, current_measurement=current_measurement,
+            mesa_return=mesa_return, return_matches_existence=return_matches_existence,
+            mesa_measurement=mesa_measurement, production_measurement=production_measurement,
+            control_measurement=control_measurement,
+            production_correction=production_corrections.get(production_measurement.id) if production_measurement else None,
+            has_existence=existence is not None,
+        )
         row = {"codigo": code, "pieza": next(iter(sorted(piece_names)), None), "color": _article_color(article),
                "estado": state, "bruto_kg": _fmt(gross), "neto_kg": _fmt(net),
                "fuente_medicion": measurement_source, "medicion_id": measurement_id,
@@ -1457,6 +1464,55 @@ def _revision_evidence(session, count, *, lock=False):
     summary.update(encontradas=sum(row["estado"] == "ENCONTRADA" for row in rows), no_habidas=len(marked),
                    no_habidas_corte=len(marked), no_habidas_vigentes=sum(row["estado"] == "NO_HABIDA" for row in rows))
     return summary, rows, _fingerprint({"sesion": str(count.id), "mangas": rows})
+
+
+def _revision_measurement_values(*, net, current_measurement=None, mesa_return=None,
+                                 return_matches_existence=False, mesa_measurement=None,
+                                 production_measurement=None, control_measurement=None,
+                                 production_correction=None,
+                                 has_existence=False):
+    """Resolve one truthful gross reading without mixing measurement cycles.
+
+    Every candidate is accepted only when its NET equals the current canonical
+    NET.  A Mesa return tied to the current existence wins over an older unit
+    measurement even when both NET values happen to match.  Applied production
+    corrections replace the immutable original projection.
+    """
+    def matches(value):
+        return net is not None and value is not None and Decimal(str(value)) == Decimal(net)
+
+    if return_matches_existence and mesa_return is not None:
+        valid = matches(mesa_return.neto_kg)
+        return (mesa_return.bruto_kg if valid else None,
+                "MESA_RETORNO" if valid else "MEDICION_DESACTUALIZADA",
+                str(mesa_return.id))
+    if current_measurement is not None:
+        valid = matches(current_measurement.neto_kg)
+        source = "MESA" if str(current_measurement.station_id or "").upper().startswith("MESA") else "MEDICION_UNIDAD"
+        return (current_measurement.bruto_kg if valid else None,
+                source if valid else "MEDICION_DESACTUALIZADA",
+                str(current_measurement.id))
+    if mesa_measurement is not None:
+        valid = matches(mesa_measurement.neto_kg)
+        return (mesa_measurement.bruto_kg if valid else None,
+                "MESA_INVENTARIO" if valid else "MEDICION_DESACTUALIZADA",
+                str(mesa_measurement.id))
+    if production_measurement is not None:
+        projection = production_correction or {}
+        measured_net = projection.get("peso_fisico_neto_kg", production_measurement.peso_fisico_neto_kg)
+        valid = matches(measured_net)
+        gross = projection.get("peso_bruto_kg", production_measurement.peso_bruto_kg) if valid else None
+        return (gross, "PRODUCCION" if valid else "MEDICION_DESACTUALIZADA", str(production_measurement.public_id))
+    if control_measurement is not None:
+        valid = matches(control_measurement.peso_neto_kg)
+        return (control_measurement.peso_bruto_kg if valid else None,
+                "PRODUCCION_CONTROL" if valid else "MEDICION_DESACTUALIZADA",
+                str(control_measurement.public_id))
+    if has_existence:
+        # Historical receipts preserve a canonical NET but not necessarily a
+        # gross reading. Never manufacture bruto=net for those rows.
+        return None, "RECEPCION_HISTORICA", None
+    return None, None, None
 
 
 def vista_revision_sesiones(session, actor_id):

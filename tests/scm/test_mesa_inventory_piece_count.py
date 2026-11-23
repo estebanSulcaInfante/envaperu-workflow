@@ -3,6 +3,7 @@
 import json
 import uuid
 from datetime import datetime, timezone
+from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import event
@@ -17,7 +18,7 @@ from app.models.scm_mesa_inventory import ScmMesaInventarioManga, ScmMesaInventa
 from app.models.scm_mesa_returns import ScmMesaRetornoUnion
 from app.models.scm_ot import ScmEtiquetaManga, ScmManga, ScmTrabajoImpresionManga
 from app.models.trabajador import RolOperativo, ScmCapacidad, Trabajador
-from app.services.scm_mesa_inventory import dispatch, vista_state, vista_state_conteo, vista_revision_sesion
+from app.services.scm_mesa_inventory import _revision_measurement_values, dispatch, vista_state, vista_state_conteo, vista_revision_sesion
 from app.services.scm_service_support import ScmServiceError
 
 
@@ -382,6 +383,36 @@ def test_revision_approval_accepts_optional_note_without_manual_attestations(app
         request = ScmMesaInventarioRevisionSolicitud.query.filter_by(sesion_id=uuid.UUID(opened["id"])).one()
         assert request.motivo is None
         assert request.cobertura is False and request.movimientos_revisados is False and request.busqueda is False
+
+
+def test_revision_measurement_uses_applied_production_correction():
+    original = SimpleNamespace(
+        id=101, public_id=uuid.uuid4(), peso_bruto_kg="4.100",
+        peso_fisico_neto_kg="4.000",
+    )
+    gross, source, _measurement_id = _revision_measurement_values(
+        net="4.000", production_measurement=original,
+        production_correction={"peso_bruto_kg": "5.200", "peso_fisico_neto_kg": "4.000"},
+    )
+    assert gross == "5.200" and source == "PRODUCCION"
+
+
+def test_revision_measurement_prefers_current_mesa_return_over_old_equal_net():
+    previous = SimpleNamespace(id=201, station_id="MESA-OLD", bruto_kg="3.100", neto_kg="3.000")
+    current_return = SimpleNamespace(id=202, bruto_kg="4.200", neto_kg="3.000")
+    gross, source, measurement_id = _revision_measurement_values(
+        net="3.000", current_measurement=previous, mesa_return=current_return,
+        return_matches_existence=True,
+    )
+    assert gross == "4.200" and source == "MESA_RETORNO" and measurement_id == "202"
+
+
+def test_revision_measurement_uses_matching_production_control_when_no_final_pesaje():
+    control = SimpleNamespace(public_id=uuid.uuid4(), peso_bruto_kg="4.600", peso_neto_kg="4.000")
+    gross, source, _measurement_id = _revision_measurement_values(
+        net="4.000", control_measurement=control,
+    )
+    assert gross == "4.600" and source == "PRODUCCION_CONTROL"
 
 
 def test_revision_approval_post_zero_kg_works_with_gate_off(app, review_actors):
