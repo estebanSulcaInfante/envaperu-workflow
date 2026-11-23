@@ -335,6 +335,43 @@ def test_revision_approval_post_zero_kg_works_with_gate_off(app, review_actors):
         assert status == 201 and receipt["movimientos"] == []
 
 
+def test_review_requires_coverage_and_checks_movements_by_sleeve(app, review_actors):
+    requester, approver = review_actors
+    with app.app_context():
+        opened, _ = call(requester, "POST", "/sesiones", {"nombre": "Tapas por localizar",
+            "piezas": ["Tapa"], "zona": ZONE, "clave": "same-sku-movement"})
+        found, missing = opened["esperadas"]
+        call(requester, "POST", f"/sesiones/{opened['id']}/lecturas", {"codigo": found, "zona": ZONE})
+        call(requester, "POST", f"/sesiones/{opened['id']}/cerrar",
+             {"marcar_no_habidas": True, "no_habidas": [missing], "cobertura": True})
+        def inspected():
+            review = vista_revision_sesion(db.session, approver, opened["id"])
+            return next(row for row in review["mangas"] if row["codigo"] == missing)
+        blocked = inspected()
+        assert blocked["bloquea_sesion"] and "Falta completar el recorrido" in blocked["motivo_bloqueo"]
+        _coverage_closes(requester, ["Tapa"], [OTHER_ZONE, "Z-ALMACEN-LLANTAS-3P", "Z-ALMACEN-ARMADO-4P"], prefix="complete-piece")
+        assert inspected()["aprobable"]
+        unit = ScmUnidadFisicaKg.query.filter_by(codigo=missing).one()
+        saldo = db.session.get(ScmSaldoInventarioKg, unit.saldo_id)
+        operation = ScmOperacion(operation_id=uuid.uuid4(), endpoint="test-intake", actor_id=requester,
+                                 request_sha256="a" * 64, estado_http=201, response_json={})
+        db.session.add(operation)
+        db.session.flush()
+        saldo.cantidad_fisica_kg += 1
+        movement = ScmMovimientoInventarioKg(id=uuid.uuid4(), saldo_id=saldo.id, tipo="INGRESO_PRODUCCION",
+            cantidad_delta_kg=1, saldo_fisico_resultante_kg=saldo.cantidad_fisica_kg, motivo="Ingreso de otra manga",
+            referencia_id="OTRA-MANGA-MISMO-COLOR", actor_id=requester, operation_id=operation.operation_id,
+            projection_sha256="a"*64, peso_neto_snapshot_kg=1, pesada_at_snapshot=operation.created_at)
+        db.session.add(movement)
+        db.session.commit()
+        assert inspected()["aprobable"]
+        # A reservation leaves the sleeve in stock and obstructs the entire decision.
+        unit.estado_logistico = "RESERVADA"
+        db.session.commit()
+        reserved = inspected()
+        assert reserved["estado"] == "NO_HABIDA" and reserved["bloquea_sesion"]
+
+
 def test_named_count_close_blocks_post_cut_identity_change(app, count_actor):
     with app.app_context():
         opened, _ = call(count_actor, "POST", "/sesiones", {"nombre": "Tapas", "piezas": ["Tapa"], "zona": ZONE, "clave": "named-3"})

@@ -22,6 +22,7 @@ def upgrade():
         sa.Column("estado", sa.String(length=16), nullable=False, server_default="SOLICITADA"),
         sa.Column("version_revision", sa.Integer(), nullable=False, server_default="1"),
         sa.Column("evidence_fingerprint", sa.String(length=64), nullable=False),
+        sa.Column("resultado_aprobado_json", sa.JSON(), nullable=True),
         sa.Column("solicitada_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
         sa.Column("solicitada_por_id", sa.Integer(), nullable=False),
         sa.Column("aprobada_at", sa.DateTime(timezone=True), nullable=True),

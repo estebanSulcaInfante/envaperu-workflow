@@ -243,6 +243,7 @@ class ScmMesaInventarioRevisionSolicitud(db.Model):
     estado = db.Column(db.String(16), nullable=False, default="SOLICITADA", server_default="SOLICITADA")
     version_revision = db.Column(db.Integer, nullable=False, default=1, server_default="1")
     evidence_fingerprint = db.Column(db.String(64), nullable=False)
+    resultado_aprobado_json = db.Column(db.JSON, nullable=True)
     solicitada_at = db.Column(db.DateTime(timezone=True), nullable=False, default=utc_now, server_default=db.func.now())
     solicitada_por_id = db.Column(db.Integer, db.ForeignKey("trabajador.id", ondelete="RESTRICT"), nullable=False)
     aprobada_at = db.Column(db.DateTime(timezone=True), nullable=True)

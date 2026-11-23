@@ -50,7 +50,7 @@ from app.models.scm_auditoria import ScmOperacion
 from app.services.scm_service_support import (
     ScmServiceError, acquire_kg_productive_write_lock, load_actor, load_actor_any, required_text,
 )
-from app.services.scm_warehouse_scope_service import assert_location_scope
+from app.services.scm_warehouse_scope_service import assert_location_scope, warehouse_scope
 
 
 QUANTUM = Decimal("0.001")
@@ -1175,161 +1175,236 @@ def _session_no_habida(session, session_obj, manga_id):
     ))
 
 
-def _revision_movement(session, request_id, manga_id):
-    return session.scalar(select(ScmMesaInventarioMovimiento).where(
-        ScmMesaInventarioMovimiento.revision_solicitud_id == request_id,
-        ScmMesaInventarioMovimiento.manga_id == manga_id,
-    ).order_by(ScmMesaInventarioMovimiento.created_at.desc()))
-
-
-def _revision_row(session, session_obj, code, *, request_obj=None):
-    """Build one row from the frozen scope and current canonical evidence."""
-    manga = session.scalar(select(ScmMesaInventarioManga).where(ScmMesaInventarioManga.codigo == code))
-    reading = no_habida = None
-    if manga is not None:
-        reading = session.scalar(select(ScmMesaInventarioLectura).where(
-            ScmMesaInventarioLectura.sesion_id == session_obj.id,
-            ScmMesaInventarioLectura.manga_id == manga.id,
-        ))
-        no_habida = _session_no_habida(session, session_obj, manga.id)
-    if manga is None:
-        unit = session.scalar(select(ScmUnidadFisicaKg).where(ScmUnidadFisicaKg.codigo == code))
-        article = session.get(ScmArticulo, unit.articulo_scm_id) if unit is not None else None
-        names = sorted(_piece_names(article)) if article else []
-        return {"codigo": code, "pieza": names[0] if names else None, "color": _article_color(article), "estado": "PENDIENTE" if unit else "FUERA_DE_AJUSTE", "neto_kg": _fmt(unit.kg_verificados) if unit else None, "aprobable": False, "motivo_bloqueo": "La identidad aún no tiene una lectura persistida en esta sesión." if unit else "La identidad del corte ya no existe en la fuente central."}
-    movement = _revision_movement(session, request_obj.id, manga.id) if request_obj else None
-    if movement is not None:
-        state, approvable, reason = "AJUSTADA", False, "La manga ya fue ajustada en esta solicitud."
-    elif reading is not None:
-        state, approvable, reason = "ENCONTRADA", False, "La manga fue encontrada en el corte; no requiere baja."
-    elif no_habida is None:
-        other_read = session.scalar(select(ScmMesaInventarioLectura).where(
-            ScmMesaInventarioLectura.manga_id == manga.id,
-            ScmMesaInventarioLectura.sesion_id != session_obj.id,
-            ScmMesaInventarioLectura.created_at >= (session_obj.corte_at or session_obj.created_at),
-        ).order_by(ScmMesaInventarioLectura.created_at.desc()))
-        state, approvable, reason = ("ENCONTRADA", False, "La manga fue encontrada en otra sesión del corte.") if other_read is not None else ("PENDIENTE", False, "La manga aún no está marcada como no habida en este conteo.")
-    else:
-        existence, balance = _canonical_inventory_snapshot(session, manga, lock=False)
-        cutoff = session_obj.corte_at or session_obj.created_at
-        latest_read = session.scalar(select(func.max(ScmMesaInventarioLectura.created_at)).where(
-            ScmMesaInventarioLectura.manga_id == manga.id,
-            ScmMesaInventarioLectura.created_at > (session_obj.closed_at or cutoff),
-        ))
-        latest_movement = session.scalar(select(func.max(ScmMovimientoInventarioKg.created_at)).where(
-            ScmMovimientoInventarioKg.referencia_id == manga.codigo,
-            ScmMovimientoInventarioKg.created_at > cutoff,
-        )) if existence is not None else None
-        available = (
-            existence is not None and balance is not None
-            and existence.articulo_scm_id == manga.articulo_id
-            and balance.articulo_scm_id == manga.articulo_id
-            and existence.cantidad_fisica_kg is not None and Decimal(existence.cantidad_fisica_kg) > 0
-            and balance.cantidad_fisica_kg is not None and Decimal(balance.cantidad_fisica_kg) > 0
-            and manga.estado == "DISPONIBLE" and manga.neto_kg is not None
-        )
-        scope_sessions = _review_sessions_for_manga(session, manga)
-        covered_zones = {item.zona_id for item in scope_sessions if item.estado == "CERRADA" and item.cobertura_confirmada}
-        coverage_complete = covered_zones == set(ZONE_IDS)
-        state = "NO_HABIDA" if available and latest_read is None and latest_movement is None else "FUERA_DE_AJUSTE"
-        approvable = state == "NO_HABIDA" and coverage_complete
-        reason = None if approvable else (
-            "La manga fue hallada después del cierre." if latest_read is not None else
-            "El saldo cambió después del corte." if latest_movement is not None else
-            "Falta cobertura de las cuatro zonas para esta pieza." if state == "NO_HABIDA" and not coverage_complete else
-            "La manga ya no tiene saldo canónico disponible para ajustar."
-        )
-    article = manga.articulo
-    names = sorted(_piece_names(article)) if article else []
-    return {"codigo": code, "pieza": names[0] if names else None, "color": _article_color(article), "estado": state, "neto_kg": _fmt(manga.neto_kg), "aprobable": approvable, "motivo_bloqueo": reason}
-
-
-def _revision_session_payload(session, session_obj):
-    expected = list(session_obj.esperadas_json or [])
-    request_obj = session_obj.revision_solicitud
-    rows = [_revision_row(session, session_obj, code, request_obj=request_obj) for code in expected]
-    found = sum(item["estado"] == "ENCONTRADA" for item in rows)
-    missing = 0
-    for item in rows:
-        manga = session.scalar(select(ScmMesaInventarioManga).where(ScmMesaInventarioManga.codigo == item["codigo"]))
-        if manga is not None and _session_no_habida(session, session_obj, manga.id) is not None:
-            missing += 1
-    current_missing = sum(item["estado"] == "NO_HABIDA" for item in rows)
-    summary = {
-        "id": str(session_obj.id), "nombre": session_obj.nombre,
-        "estado": request_obj.estado if request_obj else session_obj.estado,
-        "zona": session_obj.zona_id, "piezas": _session_pieces(session_obj),
-        "esperadas": len(expected), "encontradas": found, "no_habidas": missing,
-        "no_habidas_corte": missing, "no_habidas_vigentes": current_missing,
-        "solicitada_at": _iso(request_obj.solicitada_at) if request_obj else None,
-        "solicitante_id": request_obj.solicitada_por_id if request_obj else None,
-        "aprobador_id": request_obj.aprobada_por_id if request_obj else None,
-        "aprobada_at": _iso(request_obj.aprobada_at) if request_obj else None,
-        "motivo": request_obj.motivo if request_obj else None,
-        "corte_at": _iso(session_obj.corte_at),
-        "comprobante": request_obj.comprobante if request_obj else None,
+def _review_summary(count, proposal):
+    closed = count.cierre_response_json or {}
+    missing = len(closed.get("no_habidas", []))
+    return {
+        "id": str(count.id), "nombre": count.nombre, "estado": proposal.estado if proposal else count.estado,
+        "zona": count.zona_id, "zona_nombre": dict(ZONES).get(count.zona_id, count.zona_id),
+        "piezas": _session_pieces(count), "corte_at": _iso(count.corte_at),
+        "esperadas": len(count.esperadas_json or []),
+        "encontradas": closed.get("solicitud_revision", {}).get("encontradas_corte", closed.get("cantidad", 0)),
+        "no_habidas": missing, "no_habidas_corte": missing,
+        "solicitada_at": _iso(proposal.solicitada_at) if proposal else None,
+        "solicitante_id": proposal.solicitada_por_id if proposal else None,
+        "solicitante": proposal.solicitada_por.nombre_corto if proposal else None,
+        "aprobada_at": _iso(proposal.aprobada_at) if proposal else None,
+        "aprobador_id": proposal.aprobada_por_id if proposal else None,
+        "aprobador": proposal.aprobada_por.nombre_corto if proposal and proposal.aprobada_por else None,
+        "comprobante": proposal.comprobante if proposal else None,
+        "motivo": proposal.motivo if proposal else None,
     }
-    return summary, rows
 
 
-def _revision_fingerprint(session, session_obj):
-    _summary, rows = _revision_session_payload(session, session_obj)
-    return _fingerprint({"session_id": str(session_obj.id), "rows": rows})
+def _review_walk(session, count, readings):
+    """Index closed rooms and open walks for the same pieces in this campaign."""
+    by_piece = {}
+    by_code = {}
+    query = select(
+        ScmMesaInventarioSesion.id, ScmMesaInventarioSesion.nombre, ScmMesaInventarioSesion.piezas_json,
+        ScmMesaInventarioSesion.zona_id, ScmMesaInventarioSesion.estado,
+        ScmMesaInventarioSesion.cobertura_confirmada, ScmMesaInventarioSesion.esperadas_json,
+    ).where(ScmMesaInventarioSesion.campana_id == count.campana_id)
+    for item in session.execute(query):
+        pieces = _session_pieces(item)
+        if pieces:
+            index, keys = by_piece, pieces
+        elif item.nombre:
+            index, keys = by_code, item.esperadas_json or []
+        elif item.cobertura_confirmada:
+            index, keys = by_code, readings.get(item.id, [])
+        else:
+            continue
+        for key in keys:
+            rooms = index.setdefault(key, set())
+            if item.estado != "CERRADA":
+                rooms.add("ABIERTA")
+            elif item.cobertura_confirmada:
+                rooms.add(item.zona_id)
+    return by_piece, by_code
 
 
-def _revision_version_from_fingerprint(fingerprint):
-    # PostgreSQL INTEGER is the persisted contract; keep the derived token
-    # within signed 32-bit range while the full SHA-256 remains persisted as
-    # the authoritative signature.
-    return int(str(fingerprint)[:7], 16)
+def _review_movements(session, proposal):
+    if not proposal or proposal.estado != "APROBADA":
+        return []
+    query = select(ScmMesaInventarioMovimiento, ScmMesaInventarioManga.codigo).join(
+        ScmMesaInventarioManga, ScmMesaInventarioManga.id == ScmMesaInventarioMovimiento.manga_id
+    ).where(ScmMesaInventarioMovimiento.revision_solicitud_id == proposal.id).order_by(ScmMesaInventarioManga.codigo)
+    return [
+        {"codigo": code, "delta_kg": _fmt(movement.delta_kg), "movimiento_id": str(movement.id),
+         "kardex_movimiento_id": str(movement.kardex_movimiento_id)}
+        for movement, code in session.execute(query)
+    ]
 
 
-def _current_revision_version(session, session_obj):
-    request_obj = session_obj.revision_solicitud
-    if request_obj is None:
-        return 1
-    current_fingerprint = _revision_fingerprint(session, session_obj)
-    return request_obj.version_revision if current_fingerprint == request_obj.evidence_fingerprint else _revision_version_from_fingerprint(current_fingerprint)
+def _review_classification(*, marked, read, booked, unit, manga, existence, balance, location, reserved, in_custody, moved, rooms):
+    if booked:
+        return "AJUSTADA", None, False
+    if read:
+        return "ENCONTRADA", "Localizada después del cierre." if marked else None, False
+    if in_custody or (unit and (unit.estado == "HISTORICA" or unit.estado_logistico in (
+        "RETIRADA_ARMADO", "RETIRADA_CLIENTE_MN31", "REVERSADA",
+    ))):
+        return "FUERA_DE_AJUSTE", "La manga ya salió del saldo disponible. Revisa su custodia.", False
+    if not marked:
+        return "PENDIENTE", "Revisa esta manga antes de aprobar el conteo.", True
+    if moved:
+        return "NO_HABIDA", "Hay un movimiento posterior de esta manga. Localízala o revisa su custodia.", True
+    if reserved or (unit and unit.estado_logistico == "RESERVADA"):
+        return "NO_HABIDA", "La manga está reservada.", True
+    if not manga or not unit or not existence or not balance or not location or (
+        unit.id != manga.unidad_fisica_id or unit.ubicacion_id != location.id
+        or unit.estado_logistico not in ("RECIBIDA_ALMACEN", "ALMACENADA_CONTROLADA", "DISPONIBLE_PRODUCCION")
+        or existence.ubicacion_id != location.id or balance.ubicacion_id != location.id
+        or unit.articulo_scm_id != manga.articulo_id or existence.articulo_scm_id != manga.articulo_id
+        or balance.articulo_scm_id != manga.articulo_id or manga.estado != "DISPONIBLE"
+        or existence.cantidad_fisica_kg is None or existence.cantidad_fisica_kg <= 0
+        or manga.neto_kg != existence.cantidad_fisica_kg
+    ):
+        return "NO_HABIDA", "Comprueba el neto y la existencia de esta manga en el Kardex.", True
+    if "ABIERTA" in rooms:
+        return "NO_HABIDA", "Todavía hay un conteo abierto para esta pieza.", True
+    missing_rooms = [name for key, name in ZONES if key not in rooms]
+    if missing_rooms:
+        return "NO_HABIDA", "Falta completar el recorrido en " + ", ".join(missing_rooms) + ".", True
+    return "NO_HABIDA", None, False
+
+
+def _revision_evidence(session, count, *, lock=False):
+    proposal = count.revision_solicitud
+    codes = sorted(set(count.esperadas_json or []))
+    cutoff = count.corte_at or count.created_at
+    # All rows come from the frozen scope, even when an identity has moved since.
+    variants = selectinload(ScmArticulo.pieza_color).selectinload(ScmArticuloPiezaColor.pieza_color)
+    articles = selectinload(ScmUnidadFisicaKg.articulo).options(
+        variants.selectinload(PiezaColor.pieza_rel), variants.selectinload(PiezaColor.color_produccion_rel))
+    unit_query = select(ScmUnidadFisicaKg).where(ScmUnidadFisicaKg.codigo.in_(codes)).order_by(ScmUnidadFisicaKg.id)
+    if lock:
+        unit_query = unit_query.with_for_update().execution_options(populate_existing=True)
+    units = {u.codigo: u for u in session.scalars(unit_query.options(articles))}
+    mangas = {m.codigo: m for m in session.scalars(select(ScmMesaInventarioManga).where(ScmMesaInventarioManga.codigo.in_(codes)))}
+    manga_ids = {m.id: m.codigo for m in mangas.values()}
+    unit_ids = [u.id for u in units.values()]
+    exists_query = select(ScmExistenciaMangaKg).where(ScmExistenciaMangaKg.unidad_fisica_kg_id.in_(unit_ids),
+        ScmExistenciaMangaKg.estado_logistico != "REVERSADA").order_by(ScmExistenciaMangaKg.id)
+    if lock:
+        exists_query = exists_query.with_for_update().execution_options(populate_existing=True)
+    existences = {e.unidad_fisica_kg_id: e for e in session.scalars(exists_query)}
+    balance_ids = {e.saldo_id for e in existences.values()}
+    balance_query = select(ScmSaldoInventarioKg).where(ScmSaldoInventarioKg.id.in_(balance_ids)).order_by(ScmSaldoInventarioKg.id)
+    if lock:
+        balance_query = balance_query.with_for_update().execution_options(populate_existing=True)
+    balances = {b.id: b for b in session.scalars(balance_query)}
+    location = session.scalar(select(ScmUbicacionInventario).where(ScmUbicacionInventario.codigo == SALDO_KEY, ScmUbicacionInventario.activo.is_(True)))
+    read_query = select(ScmMesaInventarioLectura.sesion_id, ScmMesaInventarioLectura.manga_id, ScmMesaInventarioLectura.created_at).where(ScmMesaInventarioLectura.manga_id.in_(manga_ids))
+    visits, observed = {}, set()
+    for session_id, manga_id, timestamp in session.execute(read_query):
+        code = manga_ids[manga_id]
+        visits.setdefault(session_id, set()).add(code)
+        if session_id == count.id or _at_or_after(timestamp, cutoff):
+            observed.add(code)
+    by_piece, by_code = _review_walk(session, count, visits)
+    marked = set(session.scalars(select(ScmMesaInventarioNoHabida.manga_id).where(ScmMesaInventarioNoHabida.sesion_id == count.id)))
+    booked = {row["codigo"]: row for row in _review_movements(session, proposal)}
+    movements = set(session.scalars(select(ScmMovimientoInventarioKg.referencia_id).where(
+        ScmMovimientoInventarioKg.referencia_id.in_(codes), ScmMovimientoInventarioKg.created_at > cutoff)))
+    reserved = set(session.scalars(select(ScmReservaUnidadKg.unidad_id).where(
+        ScmReservaUnidadKg.unidad_id.in_(unit_ids), ScmReservaUnidadKg.estado == "ACTIVA")))
+    custody = set(session.scalars(select(ScmRetiroArmadoKgItem.unidad_id).join(ScmRetiroArmadoKg).where(
+        ScmRetiroArmadoKgItem.unidad_id.in_(unit_ids), ScmRetiroArmadoKg.estado.in_(("ABIERTO", "CONCILIACION_PENDIENTE")))))
+    rows, proposed_by_balance = [], {}
+    for code in codes:
+        unit, manga = units.get(code), mangas.get(code)
+        article = unit.articulo if unit else (manga.articulo if manga else None)
+        piece_names = _piece_names(article) if article else set()
+        rooms = set(by_code.get(code, ())).union(*(by_piece.get(piece, ()) for piece in piece_names))
+        existence = existences.get(unit.id) if unit else None
+        balance = balances.get(existence.saldo_id) if existence else None
+        state, explanation, blocking = _review_classification(
+            marked=manga is not None and manga.id in marked, read=code in observed, booked=code in booked,
+            unit=unit, manga=manga, existence=existence, balance=balance, location=location,
+            reserved=unit is not None and unit.id in reserved, in_custody=unit is not None and unit.id in custody,
+            moved=code in movements, rooms=rooms)
+        net = existence.cantidad_fisica_kg if existence else None
+        if net is None:
+            net = manga.neto_kg if manga else (unit.kg_verificados if unit else None)
+        if code in booked:
+            net = -Decimal(booked[code]["delta_kg"])
+        row = {"codigo": code, "pieza": next(iter(sorted(piece_names)), None), "color": _article_color(article),
+               "estado": state, "neto_kg": _fmt(net), "aprobable": state == "NO_HABIDA" and not blocking,
+               "bloquea_sesion": blocking, "motivo_bloqueo": explanation}
+        rows.append(row)
+        if row["aprobable"]:
+            proposed_by_balance.setdefault(balance.id, []).append(row)
+    for balance_id, items in proposed_by_balance.items():
+        balance = balances[balance_id]
+        free = balance.cantidad_fisica_kg - balance.cantidad_reservada_kg - balance.cantidad_no_disponible_kg
+        if sum(Decimal(item["neto_kg"]) for item in items) > free:
+            for item in items:
+                item.update(aprobable=False, bloquea_sesion=True, motivo_bloqueo="El saldo libre de la pieza y color no alcanza para el ajuste completo.")
+    summary = _review_summary(count, proposal)
+    summary.update(encontradas=sum(row["estado"] == "ENCONTRADA" for row in rows), no_habidas=len(marked),
+                   no_habidas_corte=len(marked), no_habidas_vigentes=sum(row["estado"] == "NO_HABIDA" for row in rows))
+    return summary, rows, _fingerprint({"sesion": str(count.id), "mangas": rows})
 
 
 def vista_revision_sesiones(session, actor_id):
     _actor(session, actor_id, "INVENTARIO_VER")
-    result = []
-    for item in session.scalars(select(ScmMesaInventarioSesion).where(
-        ScmMesaInventarioSesion.revision_solicitud.has(),
-    ).order_by(ScmMesaInventarioSesion.created_at.desc())).all():
-        summary, _rows = _revision_session_payload(session, item)
-        result.append(summary)
-    return {"sesiones": result}
+    request_load = selectinload(ScmMesaInventarioSesion.revision_solicitud)
+    requests = select(ScmMesaInventarioSesion).join(ScmMesaInventarioRevisionSolicitud).options(
+        request_load.selectinload(ScmMesaInventarioRevisionSolicitud.solicitada_por),
+        request_load.selectinload(ScmMesaInventarioRevisionSolicitud.aprobada_por)
+    ).order_by((ScmMesaInventarioRevisionSolicitud.estado == "SOLICITADA").desc(),
+               ScmMesaInventarioRevisionSolicitud.solicitada_at.desc())
+    scope = warehouse_scope(session, actor_id=actor_id)
+    if scope["configured"] and not scope["transversal"]:
+        hidden_zones = select(ScmUbicacionInventario.codigo).where(
+            ScmUbicacionInventario.codigo.in_(ZONE_IDS),
+            or_(ScmUbicacionInventario.almacen_id.is_(None),
+                ScmUbicacionInventario.almacen_id.not_in(scope["warehouse_ids"])))
+        requests = requests.where(ScmMesaInventarioSesion.zona_id.not_in(hidden_zones))
+    # A list item describes the count at submission. Only opening it resolves live identities.
+    return {"sesiones": [_review_summary(item, item.revision_solicitud) for item in session.scalars(requests)]}
 
 
 def vista_revision_sesion(session, actor_id, session_id):
     actor = _actor(session, actor_id, "INVENTARIO_VER")
-    obj = _session(session, actor.id, session_id)
-    if obj.revision_solicitud is None:
-        raise ScmServiceError("REVISION_NOT_REQUESTED", "La sesión no tiene una solicitud de revisión activa.", status_code=404)
-    current_version = _current_revision_version(session, obj)
-    summary, rows = _revision_session_payload(session, obj)
+    count = _session(session, actor.id, session_id)
+    proposal = count.revision_solicitud
+    if not proposal:
+        raise ScmServiceError("REVISION_NOT_REQUESTED", "La sesión no tiene una solicitud de revisión.", status_code=404)
+    movements = _review_movements(session, proposal)
+    if proposal.estado == "APROBADA" and proposal.resultado_aprobado_json is not None:
+        rows = copy.deepcopy(proposal.resultado_aprobado_json)
+        adjusted = {movement["codigo"] for movement in movements}
+        for row in rows:
+            if row["codigo"] in adjusted:
+                row.update(estado="AJUSTADA", aprobable=False, motivo_bloqueo="Descuento registrado al aprobar esta sesión.")
+        summary = _review_summary(count, proposal)
+        summary.update(encontradas=sum(row["estado"] == "ENCONTRADA" for row in rows), no_habidas_vigentes=0)
+        fingerprint = proposal.evidence_fingerprint
+    else:
+        summary, rows, fingerprint = _revision_evidence(session, count)
+    reason = None
+    if not actor.tiene_capacidad("INVENTARIO_AJUSTAR"):
+        reason = "Tu cuenta tiene acceso de consulta."
+    elif proposal.solicitada_por_id == actor.id:
+        reason = "Otra cuenta autorizada debe aprobar este conteo."
     return {
-        "sesion": summary, "mangas": rows,
-        "version_revision": current_version,
-        "puede_aprobar": actor.tiene_capacidad("INVENTARIO_AJUSTAR") and obj.revision_solicitud.solicitada_por_id != actor.id,
-        "movimientos_habilitados": os.environ.get("SCM_MESA_MOVIMIENTOS_HABILITADOS") == "1",
+        "sesion": summary, "mangas": rows, "version_revision": fingerprint,
+        "puede_aprobar": reason is None and proposal.estado == "SOLICITADA",
+        "motivo_bloqueo": reason, "movimientos_habilitados": os.environ.get("SCM_MESA_MOVIMIENTOS_HABILITADOS") == "1",
+        "movimientos": movements, "comprobante": proposal.comprobante,
+        "kg_descontados": _fmt(-sum((Decimal(row["delta_kg"]) for row in movements), Decimal(0))),
     }
 
 
+
+
 def _request_revision(session, actor_id, session_obj, operation_id):
-    existing = session.scalar(select(ScmMesaInventarioRevisionSolicitud).where(
-        ScmMesaInventarioRevisionSolicitud.sesion_id == session_obj.id,
-    ).with_for_update())
-    if existing is not None:
-        return existing
+    # The close command already holds the count lock and replays a closed count.
     session.flush()
-    evidence_reader = globals().get("_revision_evidence")
-    if evidence_reader is not None:
-        _summary, _rows, evidence_fingerprint = evidence_reader(session, session_obj, lock=True)
-    else:
-        evidence_fingerprint = _revision_fingerprint(session, session_obj)
+    summary, _rows, evidence_fingerprint = _revision_evidence(session, session_obj, lock=True)
     request_obj = ScmMesaInventarioRevisionSolicitud(
         id=uuid.uuid4(), sesion_id=session_obj.id, solicitada_por_id=actor_id,
         # This is the internal refresh counter.  The public optimistic
@@ -1340,7 +1415,8 @@ def _request_revision(session, actor_id, session_obj, operation_id):
     )
     session.add(request_obj)
     session.flush()
-    return request_obj
+    return {"id": str(request_obj.id), "solicitada_at": _iso(request_obj.solicitada_at),
+            "encontradas_corte": summary["encontradas"]}
 
 
 def _revision_child_operation(session, parent_id, actor_id, code):
@@ -1387,12 +1463,7 @@ def _approve_revision(session, actor_id, session_id, data, operation_id):
         return replay, status
     if request_obj.estado != "SOLICITADA":
         raise ScmServiceError("REVISION_NOT_REQUESTED", "La sesión no tiene una revisión pendiente de aprobación.", status_code=409)
-    evidence_reader = globals().get("_revision_evidence")
-    if evidence_reader is not None:
-        _summary, rows, current_fingerprint = evidence_reader(session, obj, lock=True)
-    else:
-        _summary, rows = _revision_session_payload(session, obj)
-        current_fingerprint = _revision_fingerprint(session, obj)
+    _summary, rows, current_fingerprint = _revision_evidence(session, obj, lock=True)
     if version != current_fingerprint:
         raise ScmServiceError("REVISION_STALE", "La revisión cambió desde la consulta; vuelve a cargar el detalle.", status_code=409)
     if current_fingerprint != request_obj.evidence_fingerprint:
@@ -1405,8 +1476,6 @@ def _approve_revision(session, actor_id, session_id, data, operation_id):
     if blocked_absences:
         raise ScmServiceError("REVIEW_COVERAGE_INCOMPLETE", "La sesión conserva mangas no habidas sin cobertura completa.", status_code=409, details={"codigos": blocked_absences})
     approvable = {row["codigo"] for row in rows if row["aprobable"]}
-    # Provisional product rule: approval covers the complete current set.
-    # Partial selection remains explicitly pending human confirmation.
     if set(codigos) != approvable:
         raise ScmServiceError("REVISION_SCOPE_CHANGED", "La aprobación debe cubrir todas las mangas aprobables de la sesión.", status_code=409, details={"aprobables": sorted(approvable)})
     if approvable and not all(data.get(flag) is True for flag in ("cobertura", "movimientos_revisados", "busqueda")):
@@ -1418,7 +1487,6 @@ def _approve_revision(session, actor_id, session_id, data, operation_id):
         manga = _manga_by_code(session, code, lock=True, require_inventory=True)
         if _session_no_habida(session, obj, manga.id) is None:
             raise ScmServiceError("REVISION_STALE", "La evidencia de la manga cambió durante la aprobación.", status_code=409)
-        _require_review_scope(session, manga)
         existence, balance = _canonical_inventory_snapshot(session, manga, lock=True)
         if existence is None or balance is None or manga.estado != "DISPONIBLE" or manga.neto_kg is None:
             raise ScmServiceError("REVISION_STALE", "La manga ya no tiene saldo canónico elegible.", status_code=409)
@@ -1435,8 +1503,11 @@ def _approve_revision(session, actor_id, session_id, data, operation_id):
     approved_at = _now()
     comprobante = f"REV-{str(request_obj.id)[:8].upper()}"
     request_obj.estado, request_obj.aprobada_por_id, request_obj.aprobada_at = "APROBADA", actor.id, approved_at
-    request_obj.motivo, request_obj.cobertura = reason, True
-    request_obj.movimientos_revisados, request_obj.busqueda = True, True
+    request_obj.resultado_aprobado_json = rows
+    request_obj.motivo = reason
+    request_obj.cobertura = data.get("cobertura") is True
+    request_obj.movimientos_revisados = data.get("movimientos_revisados") is True
+    request_obj.busqueda = data.get("busqueda") is True
     request_obj.codigos_json, request_obj.comprobante = codigos, comprobante
     response = {"sesion_id": str(obj.id), "comprobante": comprobante, "aprobada_at": _iso(approved_at), "movimientos": movements}
     return _complete(session, op_id, response, 201)
@@ -1925,6 +1996,8 @@ def _close_session(session, actor_id, session_id, data, operation_id):
         legacy_fingerprint = _fingerprint({"marcar_no_habidas": marked, "no_habidas": missing})
         if obj.estado != "ABIERTA":
             if obj.cierre_fingerprint in {fingerprint, legacy_fingerprint} and obj.cierre_response_json:
+                if data.get("solicitar_revision") is True and not obj.cierre_response_json.get("solicitud_revision"):
+                    raise ScmServiceError("SESSION_CLOSED", "Este conteo ya se cerró sin solicitar revisión.", status_code=409)
                 return copy.deepcopy(obj.cierre_response_json), 200
             raise ScmServiceError("SESSION_CLOSED", "La sesión ya está cerrada.", status_code=409)
         _lock_named_identities(session, obj.esperadas_json or [])
@@ -1959,8 +2032,7 @@ def _close_session(session, actor_id, session_id, data, operation_id):
         obj.estado, obj.closed_at = "CERRADA", closed_at
         obj.cierre_fingerprint = fingerprint
         if solicit_revision:
-            revision_request = _request_revision(session, actor.id, obj, op_id)
-            response["solicitud_revision"] = {"id": str(revision_request.id), "solicitada_at": _iso(revision_request.solicitada_at)}
+            response["solicitud_revision"] = _request_revision(session, actor.id, obj, op_id)
         obj.cierre_response_json = copy.deepcopy(response)
         return _complete(session, op_id, response, 200)
     op_id, replay, status = _operation(session, operation_id, "POST /inventario/sesiones/cerrar", actor.id, {"session_id": str(obj.id)})
