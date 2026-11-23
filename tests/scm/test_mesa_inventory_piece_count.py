@@ -16,7 +16,7 @@ from app.models.scm_auditoria import ScmOperacion
 from app.models.scm_mesa_inventory import ScmMesaInventarioManga, ScmMesaInventarioMovimiento, ScmMesaInventarioRevisionSolicitud
 from app.models.scm_ot import ScmEtiquetaManga, ScmManga, ScmTrabajoImpresionManga
 from app.models.trabajador import RolOperativo, ScmCapacidad, Trabajador
-from app.services.scm_mesa_inventory import dispatch, vista_state, vista_state_conteo
+from app.services.scm_mesa_inventory import dispatch, vista_state, vista_state_conteo, vista_revision_sesion
 from app.services.scm_service_support import ScmServiceError
 
 
@@ -74,8 +74,30 @@ def count_actor(app, scm_config):
         return actor.id
 
 
-def call(actor_id, method, path, data=None):
-    return dispatch(db.session, actor_id, method, path, data or {}, uuid.uuid4())
+@pytest.fixture
+def review_actors(app, count_actor):
+    with app.app_context():
+        role = RolOperativo.query.filter_by(codigo="MESA_REVIEW_APPROVER_TEST").first()
+        if role is None:
+            role = RolOperativo(codigo="MESA_REVIEW_APPROVER_TEST", nombre="Mesa review approver test")
+            db.session.add(role)
+            db.session.flush()
+        for code, name in (("INVENTARIO_VER", "Inventario ver"), ("INVENTARIO_AJUSTAR", "Inventario ajustar")):
+            capability = ScmCapacidad.query.filter_by(codigo=code).first()
+            if not any(item.codigo == code for item in role.capacidades):
+                role.capacidades.append(capability or ScmCapacidad(codigo=code, nombre=name))
+        requester = db.session.get(Trabajador, count_actor)
+        if role not in requester.roles:
+            requester.roles.append(role)
+        approver = Trabajador(codigo="TRB-REVIEW-01", nombres="Revisor", apellidos="Prueba", nombre_corto="Revisor", activo=True)
+        approver.roles.append(role)
+        db.session.add(approver)
+        db.session.commit()
+        return requester.id, approver.id
+
+
+def call(actor_id, method, path, data=None, operation=None):
+    return dispatch(db.session, actor_id, method, path, data or {}, operation or uuid.uuid4())
 
 
 def _attach_prepesaje_label(unit, existence, actor_id, index, *, label_state="IMPRESA"):
@@ -260,6 +282,57 @@ def test_marked_close_creates_request_and_legacy_review_is_blocked(app, count_ac
         with pytest.raises(ScmServiceError) as error:
             call(count_actor, "POST", "/revision", {"codigo": opened["esperadas"][0], "cobertura": True, "movimientos_revisados": True, "busqueda": True})
         assert error.value.code == "REVISION_REQUESTED_USE_APPROVAL"
+
+
+def _coverage_closes(actor_id, pieces, zones, *, prefix):
+    for index, zone in enumerate(zones):
+        opened, _ = call(actor_id, "POST", "/sesiones", {"nombre": f"Cobertura {index}", "piezas": pieces, "zona": zone, "clave": f"{prefix}-{index}"})
+        call(actor_id, "POST", f"/sesiones/{opened['id']}/cerrar", {"marcar_no_habidas": True, "no_habidas": opened["esperadas"], "cobertura": True})
+
+
+def test_revision_approval_post_mixed_scope_denial_and_idempotent_replay(app, review_actors):
+    requester, approver = review_actors
+    with app.app_context():
+        opened, _ = call(requester, "POST", "/sesiones", {"nombre": "Mixta", "piezas": ["Tapa"], "zona": ZONE, "clave": "approve-mixed"})
+        found = opened["esperadas"][0]
+        missing = opened["esperadas"][1]
+        call(requester, "POST", f"/sesiones/{opened['id']}/lecturas", {"codigo": found, "zona": ZONE})
+        call(requester, "POST", f"/sesiones/{opened['id']}/cerrar", {"marcar_no_habidas": True, "no_habidas": [missing], "cobertura": True})
+        _coverage_closes(requester, ["Tapa"], [OTHER_ZONE, "Z-ALMACEN-LLANTAS-3P", "Z-ALMACEN-ARMADO-4P"], prefix="approve-cover")
+        detail = vista_revision_sesion(db.session, approver, opened["id"])
+        body = {"version_revision": detail["version_revision"], "codigos": [missing], "motivo": "Faltante validado", "cobertura": True, "movimientos_revisados": True, "busqueda": True}
+        with pytest.raises(ScmServiceError) as error:
+            call(requester, "POST", f"/revision/sesiones/{opened['id']}/aprobar", body)
+        assert error.value.code == "APPROVER_MUST_DIFFER"
+        with pytest.raises(ScmServiceError) as error:
+            call(approver, "POST", f"/revision/sesiones/{opened['id']}/aprobar", {**body, "codigos": []})
+        assert error.value.code in {"REVISION_SCOPE_CHANGED", "REVIEW_BLOCKED"}
+        import os
+        os.environ["SCM_MESA_MOVIMIENTOS_HABILITADOS"] = "1"
+        try:
+            operation = uuid.uuid4()
+            receipt, status = call(approver, "POST", f"/revision/sesiones/{opened['id']}/aprobar", body, operation)
+            assert status == 201 and len(receipt["movimientos"]) == 1
+            replay, replay_status = call(approver, "POST", f"/revision/sesiones/{opened['id']}/aprobar", body, operation)
+            assert replay_status == 201 and replay == receipt
+            with pytest.raises(ScmServiceError) as error:
+                call(approver, "POST", f"/revision/sesiones/{opened['id']}/aprobar", body, uuid.uuid4())
+            assert error.value.code == "REVISION_NOT_REQUESTED"
+        finally:
+            os.environ.pop("SCM_MESA_MOVIMIENTOS_HABILITADOS", None)
+
+
+def test_revision_approval_post_zero_kg_works_with_gate_off(app, review_actors):
+    requester, approver = review_actors
+    with app.app_context():
+        opened, _ = call(requester, "POST", "/sesiones", {"nombre": "Sin diferencias", "piezas": ["Tapa"], "zona": ZONE, "clave": "approve-zero"})
+        for code in opened["esperadas"]:
+            call(requester, "POST", f"/sesiones/{opened['id']}/lecturas", {"codigo": code, "zona": ZONE})
+        call(requester, "POST", f"/sesiones/{opened['id']}/cerrar", {"marcar_no_habidas": False, "no_habidas": [], "solicitar_revision": True})
+        detail = vista_revision_sesion(db.session, approver, opened["id"])
+        body = {"version_revision": detail["version_revision"], "codigos": [], "motivo": "Sin diferencias", "cobertura": False, "movimientos_revisados": False, "busqueda": False}
+        receipt, status = call(approver, "POST", f"/revision/sesiones/{opened['id']}/aprobar", body)
+        assert status == 201 and receipt["movimientos"] == []
 
 
 def test_named_count_close_blocks_post_cut_identity_change(app, count_actor):
