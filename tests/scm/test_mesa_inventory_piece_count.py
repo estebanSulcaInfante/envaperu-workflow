@@ -466,6 +466,16 @@ def test_revision_measurement_uses_matching_production_control_when_no_final_pes
     assert gross == "4.600" and source == "PRODUCCION_CONTROL"
 
 
+def test_revision_control_selection_falls_back_from_old_link_and_rejects_ambiguous_matches():
+    closure_at = datetime(2026, 11, 23, 10, 0, tzinfo=timezone.utc)
+    existence = SimpleNamespace(manga_id=77, peso_neto_snapshot_kg="4.000", pesada_at_snapshot=closure_at)
+    old = SimpleNamespace(manga_id=77, peso_neto_kg="3.500", pesado_at=datetime(2026, 11, 22, 10, 0, tzinfo=timezone.utc), public_id=uuid.uuid4())
+    current = SimpleNamespace(manga_id=77, peso_neto_kg="4.000", pesado_at=closure_at, public_id=uuid.uuid4())
+    assert _select_revision_control(existence=existence, linked_control=old, candidates=[old, current]) is current
+    duplicate = SimpleNamespace(manga_id=77, peso_neto_kg="4.000", pesado_at=closure_at, public_id=uuid.uuid4())
+    assert _select_revision_control(existence=existence, linked_control=old, candidates=[old, current, duplicate]) is None
+
+
 def test_revision_approval_post_zero_kg_works_with_gate_off(app, review_actors):
     requester, approver = review_actors
     with app.app_context():

@@ -1885,21 +1885,12 @@ def _revision_evidence(session, count, *, lock=False):
         for unit_id, existence in existences.items():
             movement = ingress_movements.get(existence.movimiento_ingreso_id)
             linked = controls_by_public.get(str(movement.referencia_id)) if movement and movement.referencia_id else None
-            linked_matches = linked is not None and linked.manga_id == existence.manga_id and (
-                linked.peso_neto_kg is not None and existence.peso_neto_snapshot_kg is not None
-                and Decimal(linked.peso_neto_kg) == Decimal(existence.peso_neto_snapshot_kg)
-                and linked.pesado_at == existence.pesada_at_snapshot
+            selected_control = _select_revision_control(
+                existence=existence, linked_control=linked,
+                candidates=controls_by_manga.get(existence.manga_id, ()),
             )
-            if linked_matches:
-                control_measurements[unit_id] = linked
-                continue
-            candidates = controls_by_manga.get(existence.manga_id, ())
-            matching = [control for control in candidates
-                        if control.peso_neto_kg is not None and existence.peso_neto_snapshot_kg is not None
-                        and Decimal(control.peso_neto_kg) == Decimal(existence.peso_neto_snapshot_kg)
-                        and control.pesado_at == existence.pesada_at_snapshot]
-            if len(matching) == 1:
-                control_measurements[unit_id] = matching[0]
+            if selected_control is not None:
+                control_measurements[unit_id] = selected_control
     current_measurements = {}
     current_measurement_ids = {u.medicion_vigente_id for u in units.values() if u.medicion_vigente_id is not None}
     if current_measurement_ids:
@@ -2052,6 +2043,21 @@ def _revision_measurement_values(*, net, current_measurement=None, mesa_return=N
         # gross reading. Never manufacture bruto=net for those rows.
         return None, "RECEPCION_HISTORICA", None
     return None, None, None
+
+
+def _select_revision_control(*, existence, linked_control=None, candidates=()):
+    """Choose one control-KG source for the exact canonical receipt snapshot."""
+    def matches(control):
+        return control is not None and control.manga_id == existence.manga_id and (
+            control.peso_neto_kg is not None and existence.peso_neto_snapshot_kg is not None
+            and Decimal(control.peso_neto_kg) == Decimal(existence.peso_neto_snapshot_kg)
+            and control.pesado_at == existence.pesada_at_snapshot
+        )
+
+    if matches(linked_control):
+        return linked_control
+    matching = [control for control in candidates if matches(control)]
+    return matching[0] if len(matching) == 1 else None
 
 
 def vista_revision_sesiones(session, actor_id):
