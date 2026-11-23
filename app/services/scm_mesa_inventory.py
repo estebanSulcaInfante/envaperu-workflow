@@ -1240,12 +1240,13 @@ def _review_movements(session, proposal):
 def _review_classification(*, marked, read, booked, unit, manga, existence, balance, location, reserved, in_custody, moved, rooms):
     if booked:
         return "AJUSTADA", None, False
-    if read:
-        return "ENCONTRADA", "Localizada después del cierre." if marked else None, False
     if in_custody or (unit and (unit.estado == "HISTORICA" or unit.estado_logistico in (
         "RETIRADA_ARMADO", "RETIRADA_CLIENTE_MN31", "REVERSADA",
     ))):
-        return "FUERA_DE_AJUSTE", "La manga ya salió del saldo disponible. Revisa su custodia.", False
+        note = "Se registró su lectura. " if read else ""
+        return "FUERA_DE_AJUSTE", note + "La manga ya salió del saldo disponible. Revisa su custodia.", False
+    if read:
+        return "ENCONTRADA", "Localizada después del cierre." if marked else None, False
     if not marked:
         return "PENDIENTE", "Revisa esta manga antes de aprobar el conteo.", True
     if moved:
