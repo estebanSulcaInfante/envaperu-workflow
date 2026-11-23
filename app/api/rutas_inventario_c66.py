@@ -24,9 +24,9 @@ def authorize():
     # Reviewing a candidate is an observation operation. Confirming a
     # missing manga is deliberately checked again by ``_missing`` with the
     # stronger INVENTARIO_AJUSTAR capability.
-    if request.path.endswith("/faltantes"):
+    if request.path.endswith("/faltantes") or request.path.endswith("/revision/sesiones/aprobar"):
         capability = "INVENTARIO_AJUSTAR"
-    elif request.path.endswith("/revision"):
+    elif "/revision" in request.path:
         # Review is a read/review workflow in SCM web. It must not grant the
         # station's physical count capability as a side effect.
         capability = "INVENTARIO_VER"
@@ -56,6 +56,16 @@ def state():
 def revision_state():
     """Review queue for SCM web, next to the C66 count workspace."""
     return jsonify(inventory.vista_state_revision(db.session, g.scm_actor_id))
+
+
+@conteo_c66_bp.get("/revision/sesiones")
+def revision_sessions():
+    return jsonify(inventory.vista_revision_sesiones(db.session, g.scm_actor_id))
+
+
+@conteo_c66_bp.get("/revision/sesiones/<uuid:session_id>")
+def revision_session_detail(session_id):
+    return jsonify(inventory.vista_revision_sesion(db.session, g.scm_actor_id, session_id))
 
 
 def command(path, fields):
@@ -99,7 +109,7 @@ def remove(session_id, code):
 
 @conteo_c66_bp.post("/sesiones/<uuid:session_id>/cerrar")
 def close(session_id):
-    return command(f"/sesiones/{session_id}/cerrar", {"cobertura", "marcar_no_habidas", "no_habidas"})
+    return command(f"/sesiones/{session_id}/cerrar", {"cobertura", "marcar_no_habidas", "no_habidas", "solicitar_revision"})
 
 
 @conteo_c66_bp.post("/revision")
@@ -110,3 +120,11 @@ def review():
 @conteo_c66_bp.post("/faltantes")
 def missing():
     return command("/faltantes", {"codigo", "token", "motivo", "clave"})
+
+
+@conteo_c66_bp.post("/revision/sesiones/<uuid:session_id>/aprobar")
+def approve_revision(session_id):
+    return command(f"/revision/sesiones/{session_id}/aprobar", {
+        "version_revision", "codigos", "motivo", "cobertura",
+        "movimientos_revisados", "busqueda",
+    })

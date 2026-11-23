@@ -13,9 +13,9 @@ from app.models.scm_inventory import ScmUbicacionInventario
 from app.models.scm_inventory_operations import ScmAlmacen
 from app.models.scm_inventory_kg import ScmExistenciaMangaKg, ScmMovimientoInventarioKg, ScmSaldoInventarioKg, ScmUnidadFisicaKg
 from app.models.scm_auditoria import ScmOperacion
-from app.models.scm_mesa_inventory import ScmMesaInventarioManga, ScmMesaInventarioMovimiento
+from app.models.scm_mesa_inventory import ScmMesaInventarioManga, ScmMesaInventarioMovimiento, ScmMesaInventarioRevisionSolicitud
 from app.models.scm_ot import ScmEtiquetaManga, ScmManga, ScmTrabajoImpresionManga
-from app.models.trabajador import RolOperativo, Trabajador
+from app.models.trabajador import RolOperativo, ScmCapacidad, Trabajador
 from app.services.scm_mesa_inventory import dispatch, vista_state, vista_state_conteo
 from app.services.scm_service_support import ScmServiceError
 
@@ -224,6 +224,32 @@ def test_web_state_preserves_pending_from_partial_close(app, count_actor):
         state = vista_state_conteo(db.session, count_actor, opened["id"])
         current = next(item for item in state["sesiones"] if item["id"] == opened["id"])
         assert current["pendientes_conteo"] == closed["pendientes_conteo"]
+
+
+def test_close_requests_review_with_zero_missing_and_zero_movements(app, count_actor):
+    with app.app_context():
+        opened, _ = call(count_actor, "POST", "/sesiones", {"nombre": "Cero diferencias", "piezas": ["Tapa"], "zona": ZONE, "clave": "review-zero"})
+        closed, status = call(count_actor, "POST", f"/sesiones/{opened['id']}/cerrar", {"marcar_no_habidas": False, "no_habidas": [], "solicitar_revision": True})
+        assert status == 200 and closed["solicitud_revision"]["id"]
+        detail = vista_state_conteo(db.session, count_actor)
+        assert ScmMesaInventarioRevisionSolicitud.query.count() == 1
+        assert ScmMesaInventarioMovimiento.query.count() == 0
+
+
+def test_marked_close_creates_request_and_legacy_review_is_blocked(app, count_actor):
+    with app.app_context():
+        role = RolOperativo.query.filter_by(codigo="MESA_COUNT_TEST").one()
+        if not any(item.codigo == "INVENTARIO_VER" for item in role.capacidades):
+            capability = ScmCapacidad.query.filter_by(codigo="INVENTARIO_VER").first() or ScmCapacidad(codigo="INVENTARIO_VER", nombre="Inventario ver")
+            role.capacidades.append(capability)
+            db.session.commit()
+        opened, _ = call(count_actor, "POST", "/sesiones", {"nombre": "Faltantes solicitados", "piezas": ["Tapa"], "zona": ZONE, "clave": "review-missing"})
+        closed, status = call(count_actor, "POST", f"/sesiones/{opened['id']}/cerrar", {"marcar_no_habidas": True, "no_habidas": opened["esperadas"]})
+        assert status == 200 and closed["solicitud_revision"]["id"]
+        assert ScmMesaInventarioRevisionSolicitud.query.count() == 1
+        with pytest.raises(ScmServiceError) as error:
+            call(count_actor, "POST", "/revision", {"codigo": opened["esperadas"][0], "cobertura": True, "movimientos_revisados": True, "busqueda": True})
+        assert error.value.code == "REVISION_REQUESTED_USE_APPROVAL"
 
 
 def test_named_count_close_blocks_post_cut_identity_change(app, count_actor):

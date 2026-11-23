@@ -76,6 +76,7 @@ class ScmMesaInventarioSesion(db.Model):
     campana = db.relationship("ScmMesaInventarioCampana", back_populates="sesiones")
     creado_por = db.relationship("Trabajador")
     lecturas = db.relationship("ScmMesaInventarioLectura", back_populates="sesion", cascade="all, delete-orphan")
+    revision_solicitud = db.relationship("ScmMesaInventarioRevisionSolicitud", back_populates="sesion", uselist=False)
 
 
 class ScmMesaInventarioManga(db.Model):
@@ -206,6 +207,7 @@ class ScmMesaInventarioMovimiento(db.Model):
     clave = db.Column(db.String(120), nullable=False)
     vinculo_baja_id = db.Column(Uuid(as_uuid=True), nullable=True)
     kardex_movimiento_id = db.Column(Uuid(as_uuid=True), db.ForeignKey("scm_movimiento_inventario_kg.id", ondelete="RESTRICT"), nullable=True)
+    revision_solicitud_id = db.Column(Uuid(as_uuid=True), db.ForeignKey("scm_mesa_inventario_revision_solicitud.id", ondelete="RESTRICT"), nullable=True)
     actor_id = db.Column(db.Integer, db.ForeignKey("trabajador.id", ondelete="RESTRICT"), nullable=False)
     created_at = db.Column(db.DateTime(timezone=True), nullable=False, default=utc_now, server_default=db.func.now())
 
@@ -220,6 +222,42 @@ class ScmMesaInventarioSolicitud(db.Model):
     respuesta_json = db.Column(db.JSON, nullable=False)
     status_code = db.Column(db.Integer, nullable=False)
     created_at = db.Column(db.DateTime(timezone=True), nullable=False, default=utc_now, server_default=db.func.now())
+
+
+class ScmMesaInventarioRevisionSolicitud(db.Model):
+    """Auditable review request attached to one closed named count.
+
+    The request is evidence only until an authorised approver confirms it.
+    ``evidence_fingerprint`` signs the view used for confirmation so a later
+    read, movement, or identity change cannot be applied accidentally.
+    """
+
+    __tablename__ = "scm_mesa_inventario_revision_solicitud"
+    __table_args__ = (
+        db.UniqueConstraint("sesion_id", name="uq_mesa_inv_revision_solicitud_sesion"),
+        db.CheckConstraint("estado IN ('SOLICITADA', 'APROBADA', 'INVALIDADA')", name="ck_mesa_inv_revision_solicitud_estado"),
+    )
+
+    id = db.Column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    sesion_id = db.Column(Uuid(as_uuid=True), db.ForeignKey("scm_mesa_inventario_sesion.id", ondelete="RESTRICT"), nullable=False)
+    estado = db.Column(db.String(16), nullable=False, default="SOLICITADA", server_default="SOLICITADA")
+    version_revision = db.Column(db.Integer, nullable=False, default=1, server_default="1")
+    evidence_fingerprint = db.Column(db.String(64), nullable=False)
+    solicitada_at = db.Column(db.DateTime(timezone=True), nullable=False, default=utc_now, server_default=db.func.now())
+    solicitada_por_id = db.Column(db.Integer, db.ForeignKey("trabajador.id", ondelete="RESTRICT"), nullable=False)
+    aprobada_at = db.Column(db.DateTime(timezone=True), nullable=True)
+    aprobada_por_id = db.Column(db.Integer, db.ForeignKey("trabajador.id", ondelete="RESTRICT"), nullable=True)
+    motivo = db.Column(db.String(240), nullable=True)
+    cobertura = db.Column(db.Boolean, nullable=False, default=False, server_default=db.false())
+    movimientos_revisados = db.Column(db.Boolean, nullable=False, default=False, server_default=db.false())
+    busqueda = db.Column(db.Boolean, nullable=False, default=False, server_default=db.false())
+    codigos_json = db.Column(db.JSON, nullable=False, default=list, server_default="[]")
+    comprobante = db.Column(db.String(120), nullable=True)
+    operation_id = db.Column(Uuid(as_uuid=True), db.ForeignKey("scm_operacion.operation_id", ondelete="RESTRICT"), nullable=True)
+
+    sesion = db.relationship("ScmMesaInventarioSesion", back_populates="revision_solicitud")
+    solicitada_por = db.relationship("Trabajador", foreign_keys=[solicitada_por_id])
+    aprobada_por = db.relationship("Trabajador", foreign_keys=[aprobada_por_id])
 
 
 # Aliases keep the model discoverable to callers using either Spanish domain
@@ -240,4 +278,5 @@ __all__ = [
     "ScmMesaInventarioNoHabida",
     "ScmMesaInventarioPesaje", "ScmMesaInventarioRevision",
     "ScmMesaInventarioMovimiento", "ScmMesaInventarioSolicitud",
+    "ScmMesaInventarioRevisionSolicitud",
 ]

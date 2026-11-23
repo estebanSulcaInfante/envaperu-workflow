@@ -235,6 +235,7 @@ from app.models.scm_mesa_inventory import (
     ScmMesaInventarioRevision,
     ScmMesaInventarioMovimiento,
     ScmMesaInventarioSolicitud,
+    ScmMesaInventarioRevisionSolicitud,
 )
 from app.models.scm_mesa_returns import (
     ScmMesaRetornoUnion,
