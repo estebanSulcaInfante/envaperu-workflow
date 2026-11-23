@@ -1228,11 +1228,15 @@ def _revision_row(session, session_obj, code, *, request_obj=None):
             and balance.cantidad_fisica_kg is not None and Decimal(balance.cantidad_fisica_kg) > 0
             and manga.estado == "DISPONIBLE" and manga.neto_kg is not None
         )
+        scope_sessions = _review_sessions_for_manga(session, manga)
+        covered_zones = {item.zona_id for item in scope_sessions if item.estado == "CERRADA" and item.cobertura_confirmada}
+        coverage_complete = covered_zones == set(ZONE_IDS)
         state = "NO_HABIDA" if available and latest_read is None and latest_movement is None else "FUERA_DE_AJUSTE"
-        approvable = state == "NO_HABIDA"
+        approvable = state == "NO_HABIDA" and coverage_complete
         reason = None if approvable else (
             "La manga fue hallada después del cierre." if latest_read is not None else
             "El saldo cambió después del corte." if latest_movement is not None else
+            "Falta cobertura de las cuatro zonas para esta pieza." if state == "NO_HABIDA" and not coverage_complete else
             "La manga ya no tiene saldo canónico disponible para ajustar."
         )
     article = manga.articulo
@@ -1250,12 +1254,20 @@ def _revision_session_payload(session, session_obj):
         manga = session.scalar(select(ScmMesaInventarioManga).where(ScmMesaInventarioManga.codigo == item["codigo"]))
         if manga is not None and _session_no_habida(session, session_obj, manga.id) is not None:
             missing += 1
+    current_missing = sum(item["estado"] == "NO_HABIDA" for item in rows)
     summary = {
         "id": str(session_obj.id), "nombre": session_obj.nombre,
         "estado": request_obj.estado if request_obj else session_obj.estado,
         "zona": session_obj.zona_id, "piezas": _session_pieces(session_obj),
         "esperadas": len(expected), "encontradas": found, "no_habidas": missing,
+        "no_habidas_corte": missing, "no_habidas_vigentes": current_missing,
         "solicitada_at": _iso(request_obj.solicitada_at) if request_obj else None,
+        "solicitante_id": request_obj.solicitada_por_id if request_obj else None,
+        "aprobador_id": request_obj.aprobada_por_id if request_obj else None,
+        "aprobada_at": _iso(request_obj.aprobada_at) if request_obj else None,
+        "motivo": request_obj.motivo if request_obj else None,
+        "corte_at": _iso(session_obj.corte_at),
+        "comprobante": request_obj.comprobante if request_obj else None,
     }
     return summary, rows
 
@@ -1265,11 +1277,19 @@ def _revision_fingerprint(session, session_obj):
     return _fingerprint({"session_id": str(session_obj.id), "rows": rows})
 
 
+def _revision_version_from_fingerprint(fingerprint):
+    # PostgreSQL INTEGER is the persisted contract; keep the derived token
+    # within signed 32-bit range while the full SHA-256 remains persisted as
+    # the authoritative signature.
+    return int(str(fingerprint)[:7], 16)
+
+
 def _current_revision_version(session, session_obj):
     request_obj = session_obj.revision_solicitud
     if request_obj is None:
         return 1
-    return request_obj.version_revision + (1 if _revision_fingerprint(session, session_obj) != request_obj.evidence_fingerprint else 0)
+    current_fingerprint = _revision_fingerprint(session, session_obj)
+    return request_obj.version_revision if current_fingerprint == request_obj.evidence_fingerprint else _revision_version_from_fingerprint(current_fingerprint)
 
 
 def vista_revision_sesiones(session, actor_id):
@@ -1293,7 +1313,7 @@ def vista_revision_sesion(session, actor_id, session_id):
     return {
         "sesion": summary, "mangas": rows,
         "version_revision": current_version,
-        "puede_aprobar": actor.tiene_capacidad("INVENTARIO_AJUSTAR"),
+        "puede_aprobar": actor.tiene_capacidad("INVENTARIO_AJUSTAR") and obj.revision_solicitud.solicitada_por_id != actor.id,
         "movimientos_habilitados": os.environ.get("SCM_MESA_MOVIMIENTOS_HABILITADOS") == "1",
     }
 
@@ -1305,10 +1325,11 @@ def _request_revision(session, actor_id, session_obj, operation_id):
     if existing is not None:
         return existing
     session.flush()
+    evidence_fingerprint = _revision_fingerprint(session, session_obj)
     request_obj = ScmMesaInventarioRevisionSolicitud(
         id=uuid.uuid4(), sesion_id=session_obj.id, solicitada_por_id=actor_id,
-        version_revision=1,
-        evidence_fingerprint=_revision_fingerprint(session, session_obj),
+        version_revision=_revision_version_from_fingerprint(evidence_fingerprint),
+        evidence_fingerprint=evidence_fingerprint,
         operation_id=operation_id,
     )
     session.add(request_obj)
@@ -1331,7 +1352,7 @@ def _revision_child_operation(session, parent_id, actor_id, code):
 
 def _approve_revision(session, actor_id, session_id, data, operation_id):
     actor = _actor(session, actor_id, "INVENTARIO_AJUSTAR")
-    obj = _session(session, actor.id, session_id, lock=True)
+    obj = _lock_count_session(session, actor.id, session_id)
     request_obj = session.scalar(select(ScmMesaInventarioRevisionSolicitud).where(
         ScmMesaInventarioRevisionSolicitud.sesion_id == obj.id,
     ).with_for_update())
@@ -1343,10 +1364,6 @@ def _approve_revision(session, actor_id, session_id, data, operation_id):
         version = int(data.get("version_revision"))
     except (TypeError, ValueError) as exc:
         raise ScmServiceError("REVISION_VERSION_REQUIRED", "version_revision es obligatorio.", status_code=422) from exc
-    current_fingerprint = _revision_fingerprint(session, obj)
-    expected_version = request_obj.version_revision + (1 if current_fingerprint != request_obj.evidence_fingerprint else 0)
-    if version != expected_version:
-        raise ScmServiceError("REVISION_STALE", "La revisión cambió desde la consulta; vuelve a cargar el detalle.", status_code=409)
     codigos = data.get("codigos")
     if not isinstance(codigos, list) or any(not isinstance(code, str) or not code.strip() for code in codigos):
         raise ScmServiceError("INVALID_CODES", "codigos debe ser una lista de códigos.", status_code=422)
@@ -1361,18 +1378,26 @@ def _approve_revision(session, actor_id, session_id, data, operation_id):
         return replay, status
     if request_obj.estado != "SOLICITADA":
         raise ScmServiceError("REVISION_NOT_REQUESTED", "La sesión no tiene una revisión pendiente de aprobación.", status_code=409)
+    current_fingerprint = _revision_fingerprint(session, obj)
+    expected_version = request_obj.version_revision if current_fingerprint == request_obj.evidence_fingerprint else _revision_version_from_fingerprint(current_fingerprint)
+    if version != expected_version:
+        raise ScmServiceError("REVISION_STALE", "La revisión cambió desde la consulta; vuelve a cargar el detalle.", status_code=409)
     if current_fingerprint != request_obj.evidence_fingerprint:
         request_obj.version_revision = expected_version
         request_obj.evidence_fingerprint = current_fingerprint
-    _require_movement_gate()
     _summary, rows = _revision_session_payload(session, obj)
+    blocked_absences = [row["codigo"] for row in rows if row["estado"] == "NO_HABIDA" and not row["aprobable"]]
+    if blocked_absences:
+        raise ScmServiceError("REVIEW_COVERAGE_INCOMPLETE", "La sesión conserva mangas no habidas sin cobertura completa.", status_code=409, details={"codigos": blocked_absences})
     approvable = {row["codigo"] for row in rows if row["aprobable"]}
     # Provisional product rule: approval covers the complete current set.
     # Partial selection remains explicitly pending human confirmation.
     if set(codigos) != approvable:
         raise ScmServiceError("REVISION_SCOPE_CHANGED", "La aprobación debe cubrir todas las mangas aprobables de la sesión.", status_code=409, details={"aprobables": sorted(approvable)})
-    if not all(data.get(flag) is True for flag in ("cobertura", "movimientos_revisados", "busqueda")):
+    if approvable and not all(data.get(flag) is True for flag in ("cobertura", "movimientos_revisados", "busqueda")):
         raise ScmServiceError("REVIEW_INCOMPLETE", "La revisión requiere cobertura, movimientos y búsqueda dirigida.", status_code=409)
+    if approvable:
+        _require_movement_gate()
     movements = []
     for code in sorted(approvable):
         manga = _manga_by_code(session, code, lock=True, require_inventory=True)
@@ -1893,6 +1918,8 @@ def _close_session(session, actor_id, session_id, data, operation_id):
             raise ScmServiceError("MISSING_MISMATCH", "La lista de no habidas no coincide con las pendientes del corte.", status_code=409, details={"pendientes_conteo": pending})
         if not marked and missing:
             raise ScmServiceError("MISSING_FLAG_REQUIRED", "no_habidas requiere marcar_no_habidas=true.", status_code=422)
+        if solicit_revision and not marked and pending:
+            raise ScmServiceError("REVIEW_PENDING_UNMARKED", "No se puede solicitar revisión mientras queden mangas pendientes sin marcar.", status_code=409, details={"pendientes_conteo": pending})
         op_id, replay, status = _operation(session, operation_id, "POST /inventario/sesiones/cerrar", actor.id, {
             "session_id": str(obj.id), "marcar_no_habidas": marked,
             "no_habidas": missing, "cobertura": coverage_confirmed,

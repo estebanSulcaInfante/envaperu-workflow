@@ -24,7 +24,7 @@ def authorize():
     # Reviewing a candidate is an observation operation. Confirming a
     # missing manga is deliberately checked again by ``_missing`` with the
     # stronger INVENTARIO_AJUSTAR capability.
-    if request.path.endswith("/faltantes") or request.path.endswith("/revision/sesiones/aprobar"):
+    if request.path.endswith("/faltantes") or ("/revision/sesiones/" in request.path and request.path.endswith("/aprobar")):
         capability = "INVENTARIO_AJUSTAR"
     elif "/revision" in request.path:
         # Review is a read/review workflow in SCM web. It must not grant the

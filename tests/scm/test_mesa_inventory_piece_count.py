@@ -229,11 +229,21 @@ def test_web_state_preserves_pending_from_partial_close(app, count_actor):
 def test_close_requests_review_with_zero_missing_and_zero_movements(app, count_actor):
     with app.app_context():
         opened, _ = call(count_actor, "POST", "/sesiones", {"nombre": "Cero diferencias", "piezas": ["Tapa"], "zona": ZONE, "clave": "review-zero"})
+        for code in opened["esperadas"]:
+            call(count_actor, "POST", f"/sesiones/{opened['id']}/lecturas", {"codigo": code, "zona": ZONE})
         closed, status = call(count_actor, "POST", f"/sesiones/{opened['id']}/cerrar", {"marcar_no_habidas": False, "no_habidas": [], "solicitar_revision": True})
         assert status == 200 and closed["solicitud_revision"]["id"]
         detail = vista_state_conteo(db.session, count_actor)
         assert ScmMesaInventarioRevisionSolicitud.query.count() == 1
         assert ScmMesaInventarioMovimiento.query.count() == 0
+
+
+def test_review_request_rejects_unmarked_pending_scope(app, count_actor):
+    with app.app_context():
+        opened, _ = call(count_actor, "POST", "/sesiones", {"nombre": "Pendiente sin marcar", "piezas": ["Tapa"], "zona": ZONE, "clave": "review-pending"})
+        with pytest.raises(ScmServiceError) as error:
+            call(count_actor, "POST", f"/sesiones/{opened['id']}/cerrar", {"marcar_no_habidas": False, "no_habidas": [], "solicitar_revision": True})
+        assert error.value.code == "REVIEW_PENDING_UNMARKED"
 
 
 def test_marked_close_creates_request_and_legacy_review_is_blocked(app, count_actor):
