@@ -46,6 +46,7 @@ from app.services.scm_service_support import (
     acquire_kg_productive_write_lock,
     load_actor,
 )
+from app.services.scm_mesa_label_service import compact_qr_public_id, compact_qr_value, unit_qr_value
 
 
 ZONE_NAMES = {
@@ -260,11 +261,12 @@ def _manga_aliases_by_id(session, manga_ids):
         if label.estado != "IMPRESA":
             continue
         aliases.setdefault(label.manga_id, []).extend([f"L1|{label.public_id}"])
-        qr = (label.payload_json or {}).get("qr_value")
+        legacy_qr = (label.payload_json or {}).get("qr_value")
+        qr = compact_qr_value(label)
+        if legacy_qr and legacy_qr != qr:
+            aliases[label.manga_id].append(legacy_qr)
         if qr:
             aliases[label.manga_id].append(qr)
-        else:
-            aliases[label.manga_id].append(json.dumps(label.payload_json or {}, separators=(",", ":"), sort_keys=True))
     return aliases
 
 
@@ -273,9 +275,12 @@ def _unit_aliases(session, unit):
     label = session.scalar(select(ScmEtiquetaUnidadKg).where(
         ScmEtiquetaUnidadKg.unidad_id == unit.id
     ).order_by(ScmEtiquetaUnidadKg.version.desc()))
-    if label is not None:
+    if label is not None and label.estado != "INVALIDADA":
         aliases.extend([f"L1|{label.public_id}"])
-        qr = (label.payload_json or {}).get("qr_value")
+        legacy_qr = (label.payload_json or {}).get("qr_value")
+        qr = compact_qr_value(label)
+        if legacy_qr and legacy_qr != qr:
+            aliases.append(legacy_qr)
         if qr:
             aliases.append(qr)
     return list(dict.fromkeys(aliases))
@@ -288,11 +293,18 @@ def _aliases_by_unit(session, unit_ids):
     labels = session.scalars(select(ScmEtiquetaUnidadKg).where(
         ScmEtiquetaUnidadKg.unidad_id.in_(unit_ids)
     ).order_by(ScmEtiquetaUnidadKg.unidad_id, ScmEtiquetaUnidadKg.version.desc())).all()
+    seen_units = set()
     for label in labels:
-        if aliases[label.unidad_id]:
+        if label.unidad_id in seen_units:
+            continue
+        seen_units.add(label.unidad_id)
+        if label.estado == "INVALIDADA":
             continue
         values = [f"L1|{label.public_id}"]
-        qr = (label.payload_json or {}).get("qr_value")
+        legacy_qr = (label.payload_json or {}).get("qr_value")
+        qr = compact_qr_value(label)
+        if legacy_qr and legacy_qr != qr:
+            values.append(legacy_qr)
         if qr:
             values.append(qr)
         aliases[label.unidad_id] = values
@@ -332,7 +344,7 @@ def _source_identity(session, unit, *, lock=False):
     article = unit.articulo
     if article is None or article.clase != "PIEZA_COLOR" or article.unidad_inventario != "KG":
         raise ScmServiceError("ORIGIN_NOT_KG_PIECE", "El origen no es una pieza/color KG.", status_code=409)
-    item_query = select(ScmRetiroArmadoKgItem).where(ScmRetiroArmadoKgItem.unidad_id == unit.id).join(ScmRetiroArmadoKg).order_by(ScmRetiroArmadoKg.created_at.desc()).limit(1)
+    item_query = select(ScmRetiroArmadoKgItem).where(ScmRetiroArmadoKgItem.unidad_id == unit.id).join(ScmRetiroArmadoKg).order_by(ScmRetiroArmadoKg.created_at.desc(), ScmRetiroArmadoKg.id.desc()).limit(1)
     if lock:
         item_query = item_query.with_for_update()
     item = session.scalar(item_query)
@@ -340,8 +352,24 @@ def _source_identity(session, unit, *, lock=False):
         raise ScmServiceError("ORIGIN_NOT_RETURNABLE", "La identidad no está retirada y disponible para este retorno.", status_code=409)
     piece_sku, color = _article_color(article)
     manga = getattr(item.retiro, "manga", None)
-    existence_id = unit.recepcion_vigente_id or unit.existencia_manga_kg_id
-    existence = session.get(ScmExistenciaMangaKg, existence_id) if existence_id else None
+    existence = session.scalar(
+        select(ScmExistenciaMangaKg)
+        .where(
+            ScmExistenciaMangaKg.unidad_fisica_kg_id == unit.id,
+            ScmExistenciaMangaKg.estado_logistico != "REVERSADA",
+            ScmExistenciaMangaKg.manga_id.is_not(None),
+        )
+        .order_by(
+            case((ScmExistenciaMangaKg.origen_tipo == "PRODUCCION", 0), else_=1),
+            ScmExistenciaMangaKg.recibida_at.asc(),
+            ScmExistenciaMangaKg.id.asc(),
+        )
+        .limit(1)
+    )
+    if existence is None and unit.existencia_manga_kg_id:
+        existence = session.get(ScmExistenciaMangaKg, unit.existencia_manga_kg_id)
+        if existence is not None and existence.estado_logistico == "REVERSADA":
+            existence = None
     manga = existence.manga if existence is not None else None
     lote_id = getattr(manga, "lote_articulo_id", None) if manga is not None else None
     lote_snapshot = getattr(getattr(manga, "lote_articulo", None), "codigo", None) if manga is not None else None
@@ -371,7 +399,7 @@ def _assert_current_label(session, unit, label_id):
     if unit is None:
         raise ScmServiceError("LABEL_NOT_CURRENT", "La etiqueta no corresponde a una identidad vigente.", status_code=409)
     from app.services.scm_kg_custody_service import _unit_by_code as resolve_custody_label
-    qr = json.dumps({"v": 1, "label_id": str(label_id)}, separators=(",", ":"))
+    qr = compact_qr_public_id(label_id)
     try:
         resolved = resolve_custody_label(session, qr)
     except ScmServiceError as error:
@@ -449,7 +477,8 @@ def vista_state(session, actor_id):
     original_existence = {}
     if unit_ids:
         existences = session.scalars(select(ScmExistenciaMangaKg).where(
-            ScmExistenciaMangaKg.unidad_fisica_kg_id.in_(unit_ids)
+            ScmExistenciaMangaKg.unidad_fisica_kg_id.in_(unit_ids),
+            ScmExistenciaMangaKg.estado_logistico != "REVERSADA",
         ).options(
             selectinload(ScmExistenciaMangaKg.manga).selectinload(ScmManga.lote_articulo),
             selectinload(ScmExistenciaMangaKg.manga).selectinload(ScmManga.ot),
@@ -520,12 +549,19 @@ def label(session, actor_id, codigo):
     code = _text(codigo, "codigo")
     pending = session.scalar(select(ScmMesaRetornoUnion).where(ScmMesaRetornoUnion.codigo == code).order_by(ScmMesaRetornoUnion.ciclo.desc()))
     if pending is not None:
-        return {"codigo": pending.codigo, "pieza": pending.articulo.nombre if pending.articulo else None, "pieza_codigo": pending.pieza_color_sku, "color": pending.color,
-                **_zone_payload(pending.zona_hallazgo), "neto": _fmt(pending.neto_kg), "bruto": _fmt(pending.bruto_kg), "tara": _fmt(pending.tara_kg)}
+        payload = {"codigo": pending.codigo, "pieza": pending.articulo.nombre if pending.articulo else None, "pieza_codigo": pending.pieza_color_sku, "color": pending.color,
+                   **_zone_payload(pending.zona_hallazgo), "neto": _fmt(pending.neto_kg), "bruto": _fmt(pending.bruto_kg), "tara": _fmt(pending.tara_kg)}
+        qr_value = unit_qr_value(session, pending.unidad_fisica)
+        if qr_value is not None:
+            payload["qr_value"] = qr_value
+        return payload
     unit = _unit_by_code(session, code)
     if unit is None:
         raise ScmServiceError("QR_NOT_FOUND", "La identidad de retorno no existe.", status_code=404)
     payload = _unit_label_payload(unit)
+    qr_value = unit_qr_value(session, unit)
+    if qr_value is not None:
+        payload["qr_value"] = qr_value
     return {**payload, **_zone_payload(payload.get("zona"))} if payload.get("zona") else payload
 
 
@@ -575,7 +611,7 @@ def _create_union(session, actor_id, station_id, data, operation_id):
     unit.unidad_raiz_id = unit.id
     from app.models.scm_inventory_kg import ScmEtiquetaUnidadKg
     label_id = uuid.uuid4()
-    label = {"v": 1, "label_id": str(label_id), "qr_value": json.dumps({"v": 1, "label_id": str(label_id)}, separators=(",", ":"))}
+    label = {"v": 1, "label_id": str(label_id), "qr_value": compact_qr_public_id(label_id)}
     session.add(ScmEtiquetaUnidadKg(public_id=label_id, unidad_id=unit.id, payload_json=label, payload_hash=_hash(label), estado="GENERADA"))
     union = ScmMesaRetornoUnion(codigo=code, articulo_scm_id=first["article"].id, pieza_color_sku=first["piece_sku"],
                                 color=first["color"], zona_hallazgo=data.get("zona"), unidad_fisica_id=unit.id,
@@ -643,6 +679,9 @@ def _receive(session, actor_id, station_id, data, operation_id):
         candidate = _unit_by_code(session, code)
         if candidate is not None and candidate.estado == "ACTIVA" and candidate.estado_logistico == "RETIRADA_ARMADO":
             union = None
+    if union is not None:
+        pending_unit = session.get(ScmUnidadFisicaKg, union.unidad_fisica_id)
+        _assert_current_label(session, pending_unit, label_id)
     class _Code:
         pass
     marker = _Code()

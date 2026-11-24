@@ -135,6 +135,56 @@ def _attach_prepesaje_label(unit, existence, actor_id, index, *, label_state="IM
     return label_id
 
 
+def test_label_exposes_compact_qr_for_current_original_prepesaje(app, count_actor):
+    from app.services.scm_mesa_inventory import label
+    from app.services.scm_mesa_label_service import unit_qr_value
+    from app.models.scm_catalogos import ScmCapacidad
+    from app.models.scm_inventory_kg import ScmEtiquetaUnidadKg
+
+    with app.app_context():
+        unit = ScmUnidadFisicaKg.query.filter_by(codigo="CENTRAL-TAPA-VERDE").one()
+        actor = db.session.get(Trabajador, count_actor)
+        capability = ScmCapacidad.query.filter_by(codigo="INVENTARIO_VER").first()
+        if capability is None:
+            capability = ScmCapacidad(codigo="INVENTARIO_VER", nombre="Consultar inventario")
+            db.session.add(capability)
+        actor.roles[0].capacidades.append(capability) if capability not in actor.roles[0].capacidades else None
+        existence = ScmExistenciaMangaKg.query.filter_by(unidad_fisica_kg_id=unit.id).one()
+        label_id = _attach_prepesaje_label(unit, existence, count_actor, 901)
+        kg_label_id = uuid.uuid4()
+        db.session.add(ScmEtiquetaUnidadKg(
+            public_id=kg_label_id, unidad_id=unit.id, version=1,
+            payload_json={"v": 1, "label_id": str(kg_label_id)},
+            payload_hash="e" * 64, estado="GENERADA",
+        ))
+        db.session.add(ScmMesaInventarioManga(
+            codigo=unit.codigo, unidad_fisica_id=unit.id, articulo_id=unit.articulo_scm_id,
+            estado="PENDIENTE_PESAJE",
+        ))
+        db.session.commit()
+
+        payload = label(db.session, count_actor, "CENTRAL-TAPA-VERDE")
+
+        assert payload["qr_value"] == f'{{"label_id":"{label_id}","v":1}}'
+        json_payload = label(db.session, count_actor, payload["qr_value"])
+        assert json_payload["qr_value"] == payload["qr_value"]
+        state = vista_state(db.session, count_actor)
+        current = next(item for item in state["mangas"] if item["codigo"] == unit.codigo)
+        assert current["qr_value"] == payload["qr_value"]
+        assert current["label_id"] == str(label_id)
+        assert payload["qr_value"] in current["aliases"]
+        pending = next(item for item in state["pendientes"] if item["codigo"] == unit.codigo)
+        assert pending["qr_value"] == payload["qr_value"]
+
+        prelabel = ScmEtiquetaManga.query.filter_by(public_id=label_id).one()
+        prelabel.estado = "GENERADA"
+        db.session.commit()
+        assert unit_qr_value(db.session, unit) is None
+        prelabel.estado = "INVALIDADA"
+        db.session.commit()
+        assert unit_qr_value(db.session, unit) is None
+
+
 def test_named_count_freezes_all_color_variants_and_supports_rooms(app, count_actor):
     with app.app_context():
         opened, status = call(count_actor, "POST", "/sesiones", {

@@ -24,6 +24,7 @@ from app.models.trabajador import RolOperativo, Trabajador
 from app.services.scm_mesa_inventory import dispatch, label, vista_state, vista_state_conteo, vista_state_revision
 from app.services.scm_kg_custody_service import resolve_kg_outgoing
 from app.services.scm_service_support import ScmServiceError
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
 
@@ -179,12 +180,14 @@ def test_manual_weight_is_rejected_and_confirmation_projects_canonical_ledger(ap
         old, status = _call(actor_id, "POST", "/antiguas", {"codigo": "", "articulo": article_id, "zona": "Z-ALMACEN-PIEZAS", "clave": "old-1"})
         assert status == 201
         code = old["codigo"]
+        from app.services.scm_mesa_inventory import label as mesa_label
+        qr_value = mesa_label(db.session, actor_id, code)["qr_value"]
         with pytest.raises(ScmServiceError) as error:
             _call(actor_id, "POST", "/pesajes", {"codigo": code, "bruto": "5.000", "tara": "1.000", "clave": "manual-1"})
         assert error.value.code == "CAPTURE_REQUIRED"
         weighed, status = _call(actor_id, "POST", "/pesajes", {
-            "codigo": code, "bruto": "5.000", "tara": "1.000",
-            "captura": _capture(code, 5), "clave": "weight-1",
+            "codigo": qr_value, "bruto": "5.000", "tara": "1.000",
+            "captura": _capture(qr_value, 5), "clave": "weight-1",
         })
         assert status == 201 and weighed["neto"] == "4.000"
         confirmed, status = _call(actor_id, "POST", "/confirmaciones", {
@@ -203,18 +206,50 @@ def test_manual_weight_is_rejected_and_confirmation_projects_canonical_ledger(ap
         assert outgoing["unit"]["estado_logistico"] == "RECIBIDA_ALMACEN"
         assert outgoing["unit"]["kg_verificados"] == "4.000"
         unit = db.session.query(ScmUnidadFisicaKg).one()
-        label_id = uuid.uuid4()
-        db.session.add(ScmEtiquetaUnidadKg(
-            public_id=label_id, unidad_id=unit.id, version=1,
-            payload_json={"v": 1, "label_id": str(label_id)},
-            payload_hash="0" * 64, estado="GENERADA",
-        ))
-        db.session.commit()
+        label = db.session.query(ScmEtiquetaUnidadKg).filter_by(unidad_id=unit.id).one()
+        assert label.payload_json["qr_value"] == f'{{"label_id":"{label.public_id}","v":1}}'
+        assert qr_value == f'{{"label_id":"{label.public_id}","v":1}}'
         opened, _ = _call(actor_id, "POST", "/sesiones", {"zona": "Z-ALMACEN-PIEZAS", "clave": "qr-session"})
-        _call(actor_id, "POST", f"/sesiones/{opened['id']}/lecturas", {"codigo": f"L1|{label_id}"})
+        _call(actor_id, "POST", f"/sesiones/{opened['id']}/lecturas", {"codigo": qr_value})
         assert db.session.query(ScmMesaInventarioManga).count() == 1
         # The capture token is used for validation only and is not persisted.
         assert "token" not in db.session.query(ScmMesaInventarioPesaje).one().__dict__
+
+
+def test_backfill_mesa_labels_is_idempotent_and_skips_invalidated(app, mesa_actor):
+    from app.services.scm_mesa_label_service import backfill_missing_mesa_kg_labels
+
+    actor_id, article_id = mesa_actor
+    with app.app_context():
+        old, _ = _call(actor_id, "POST", "/antiguas", {
+            "articulo": article_id, "zona": "Z-ALMACEN-PIEZAS", "clave": "legacy-backfill",
+        })
+        code = old["codigo"]
+        session, _ = _call(actor_id, "POST", "/sesiones", {
+            "zona": "Z-ALMACEN-PIEZAS", "clave": "legacy-backfill-session",
+        })
+        _call(actor_id, "POST", f"/sesiones/{session['id']}/lecturas", {"codigo": code})
+        _call(actor_id, "POST", "/pesajes", {
+            "codigo": code, "bruto": "5.000", "tara": "1.000",
+            "captura": _capture(code, 5), "clave": "legacy-backfill-weight",
+        })
+        _call(actor_id, "POST", "/confirmaciones", {
+            "codigo": code, "motivo": "Confirmación legado", "clave": "legacy-backfill-confirm",
+        })
+        unit = db.session.scalar(select(ScmUnidadFisicaKg).where(ScmUnidadFisicaKg.codigo == code))
+        label = db.session.query(ScmEtiquetaUnidadKg).filter_by(unidad_id=unit.id).one()
+        db.session.delete(label)
+        db.session.commit()
+
+        created = backfill_missing_mesa_kg_labels(db.session)
+        db.session.commit()
+        assert len(created) == 1
+        label = db.session.query(ScmEtiquetaUnidadKg).filter_by(unidad_id=unit.id).one()
+        label.estado = "INVALIDADA"
+        db.session.commit()
+
+        assert backfill_missing_mesa_kg_labels(db.session) == []
+        assert db.session.query(ScmEtiquetaUnidadKg).filter_by(unidad_id=unit.id).count() == 1
 
 
 def test_faltante_and_reappearance_project_one_negative_and_one_new_positive(app, mesa_actor, monkeypatch):

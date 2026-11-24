@@ -53,6 +53,7 @@ from app.services.scm_mesa_zones import ZONES, ZONE_NAMES
 from app.services.scm_service_support import (
     ScmServiceError, acquire_kg_productive_write_lock, load_actor, load_actor_any, required_text,
 )
+from app.services.scm_mesa_label_service import create_kg_label, unit_qr_value, unit_qr_values
 from app.services.scm_warehouse_scope_service import assert_location_scope, warehouse_scope
 
 
@@ -60,7 +61,6 @@ QUANTUM = Decimal("0.001")
 STATION_ID = "ESTACION-2"
 SALDO_KEY = "PRODUCCION_KG"
 ZONE_IDS = {item[0] for item in ZONES}
-ZONE_NAMES = dict(ZONES)
 
 
 def _now():
@@ -967,9 +967,9 @@ def _project_kardex_negative(session, *, actor_id, operation_id, manga, net, rea
     return movement, existence
 
 
-def _manga_payload(manga):
+def _manga_payload(manga, qr_value=None):
     article = manga.articulo
-    return {
+    payload = {
         "codigo": manga.codigo,
         "unidad_id": str(manga.unidad_fisica.public_id) if manga.unidad_fisica else None,
         "articulo": str(article.id if article else manga.articulo_id),
@@ -985,6 +985,12 @@ def _manga_payload(manga):
         "tara": _fmt(manga.tara_kg),
         "neto": _fmt(manga.neto_kg),
     }
+    payload["aliases"] = [manga.codigo]
+    if qr_value is not None:
+        payload["qr_value"] = qr_value
+        payload["label_id"] = json.loads(qr_value)["label_id"]
+        payload["aliases"].append(qr_value)
+    return payload
 
 
 def _fmt(value):
@@ -1089,7 +1095,9 @@ def _state(session):
             "nombre_color": article.nombre,
             "color": _article_color(article),
         })
-    mangas = [_manga_payload(item) for item in session.scalars(select(ScmMesaInventarioManga).order_by(ScmMesaInventarioManga.codigo)).all()]
+    mangas_rows = session.scalars(select(ScmMesaInventarioManga).order_by(ScmMesaInventarioManga.codigo)).all()
+    qr_by_unit = unit_qr_values(session, [item.unidad_fisica_id for item in mangas_rows if item.unidad_fisica_id])
+    mangas = [_manga_payload(item, qr_by_unit.get(item.unidad_fisica_id)) for item in mangas_rows]
     sessions = []
     for item in session.scalars(select(ScmMesaInventarioSesion).order_by(ScmMesaInventarioSesion.created_at)).all():
         named = _is_named_session(item)
@@ -1112,7 +1120,7 @@ def _state(session):
                 ),
             })
         sessions.append(projected)
-    pending = [_manga_payload(item) for item in session.scalars(select(ScmMesaInventarioManga).where(ScmMesaInventarioManga.estado.in_(("PENDIENTE_PESAJE", "PESADA_PENDIENTE_CONFIRMACION"))).order_by(ScmMesaInventarioManga.codigo)).all()]
+    pending = [item for item in mangas if item["estado"] in ("PENDIENTE_PESAJE", "PESADA_PENDIENTE_CONFIRMACION")]
     movement_rows = session.execute(select(
         ScmMesaInventarioMovimiento,
         ScmMesaInventarioManga.codigo,
@@ -2022,9 +2030,13 @@ def label(session, actor_id, codigo):
     _actor(session, actor_id, "INVENTARIO_VER")
     manga = _manga_by_code(session, codigo)
     payload = _manga_payload(manga)
-    return {"codigo": payload["codigo"], "pieza": payload["pieza"], "color": payload["color"],
-            "zona": payload["zona_nombre"], "zona_id": payload["zona_id"], "neto": payload["neto"],
-            "bruto": payload["bruto"], "tara": payload["tara"]}
+    result = {"codigo": payload["codigo"], "pieza": payload["pieza"], "color": payload["color"],
+              "zona": payload["zona_nombre"], "zona_id": payload["zona_id"], "neto": payload["neto"],
+              "bruto": payload["bruto"], "tara": payload["tara"]}
+    qr_value = unit_qr_value(session, manga.unidad_fisica)
+    if qr_value is not None:
+        result["qr_value"] = qr_value
+    return result
 
 
 def _open_session(session, actor_id, data, operation_id):
@@ -2251,6 +2263,7 @@ def _old_unit(session, actor_id, data, operation_id):
         session.flush()
         manga = ScmMesaInventarioManga(codigo=code, unidad_fisica_id=unit.id, articulo_id=article.id)
         session.add(manga)
+    create_kg_label(session, unit)
     manga.zona_hallazgo = zone
     manga.estado = "PENDIENTE_PESAJE"
     session.flush()

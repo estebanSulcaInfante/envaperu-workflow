@@ -58,12 +58,191 @@ def test_label_binding_uses_custody_resolver_for_current_identity(monkeypatch):
 
     monkeypatch.setattr(scm_kg_custody_service, "_unit_by_code", resolve)
     _assert_current_label(SimpleNamespace(), unit, label_id)
-    assert calls == [f'{{"v":1,"label_id":"{label_id}"}}']
+    assert calls == [f'{{"label_id":"{label_id}","v":1}}']
 
     monkeypatch.setattr(scm_kg_custody_service, "_unit_by_code", lambda _session, _qr: None)
     with pytest.raises(ScmServiceError) as error:
         _assert_current_label(SimpleNamespace(), unit, label_id)
     assert error.value.code == "LABEL_NOT_CURRENT"
+
+
+def test_label_exposes_compact_qr_for_current_kg_identity(app):
+    from uuid import uuid4
+
+    from app import db
+    from app.models.scm_articulos import ScmArticulo
+    from app.models.scm_inventory_kg import ScmEtiquetaUnidadKg, ScmUnidadFisicaKg
+    from app.services.scm_mesa_returns import _aliases_by_unit, _unit_by_code, label
+
+    with app.app_context():
+        actor = _state_actor(db, uuid4)
+        article = ScmArticulo(
+            codigo=f"PC-{uuid4().hex[:8]}".upper(),
+            nombre="Pieza retorno",
+            clase="PIEZA_COLOR",
+            unidad_inventario="KG",
+        )
+        unit = ScmUnidadFisicaKg(
+            public_id=uuid4(), codigo="UNION-LABEL-1", articulo=article,
+            estado="ACTIVA", estado_logistico="PENDIENTE_VERIFICACION",
+            estado_calidad="SIN_CONTROL",
+        )
+        db.session.add(unit)
+        db.session.flush()
+        unit.unidad_raiz_id = unit.id
+        old_label_id = uuid4()
+        db.session.add(ScmEtiquetaUnidadKg(
+            public_id=old_label_id, unidad_id=unit.id, version=1,
+            payload_json={"v": 1, "label_id": str(old_label_id), "qr_value": "legacy"},
+            payload_hash="a" * 64, estado="GENERADA",
+        ))
+        label_id = uuid4()
+        current_label = ScmEtiquetaUnidadKg(
+            public_id=label_id, unidad_id=unit.id, version=2,
+            payload_json={"v": 1, "label_id": str(label_id)},
+            payload_hash="b" * 64, estado="GENERADA",
+        )
+        db.session.add(current_label)
+        db.session.commit()
+
+        payload = label(db.session, actor.id, unit.codigo)
+
+        assert payload["qr_value"] == f'{{"label_id":"{label_id}","v":1}}'
+        assert label(db.session, actor.id, payload["qr_value"])["qr_value"] == payload["qr_value"]
+
+        current_label.estado = "INVALIDADA"
+        db.session.commit()
+        assert "qr_value" not in label(db.session, actor.id, unit.codigo)
+        assert _aliases_by_unit(db.session, [unit.id])[unit.id] == []
+        for stale in (f'{{"label_id":"{old_label_id}","v":1}}', f"L1|{old_label_id}"):
+            with pytest.raises(ScmServiceError) as error:
+                _unit_by_code(db.session, stale)
+            assert error.value.code == "KG_LABEL_VERSION_CONFLICT"
+
+
+def test_mesa_endpoint_exposes_compact_qr_from_persisted_kg_label(app, client):
+    import hashlib
+    from uuid import uuid4
+
+    from app import db
+    from app.models.estacion_pesaje import EstacionPesaje
+    from app.models.scm_articulos import ScmArticulo
+    from app.models.scm_inventory_kg import ScmEtiquetaUnidadKg, ScmUnidadFisicaKg
+
+    with app.app_context():
+        actor = _state_actor(db, uuid4)
+        token = "mesa-endpoint-token"
+        db.session.add(EstacionPesaje(
+            station_id="mesa-endpoint-station", codigo="MESA-ESTACION-2",
+            nombre="Mesa", ubicacion="Mesa", token_hash=hashlib.sha256(token.encode()).hexdigest(),
+        ))
+        article = ScmArticulo(
+            codigo="PC-ENDPOINT-QR", nombre="Pieza endpoint",
+            clase="PIEZA_COLOR", unidad_inventario="KG",
+        )
+        unit = ScmUnidadFisicaKg(
+            public_id=uuid4(), codigo="ENDPOINT-QR-1",
+            articulo=article, estado="ACTIVA", estado_logistico="PENDIENTE_VERIFICACION",
+            estado_calidad="SIN_CONTROL",
+        )
+        db.session.add_all([article, unit])
+        db.session.flush()
+        unit.unidad_raiz_id = unit.id
+        label_id = uuid4()
+        db.session.add(ScmEtiquetaUnidadKg(
+            public_id=label_id, unidad_id=unit.id, version=1,
+            payload_json={"v": 1, "label_id": str(label_id)},
+            payload_hash="c" * 64, estado="GENERADA",
+        ))
+        db.session.commit()
+
+    response = client.get(
+        f"/api/integration/v1/mesa/retornos/etiqueta/ENDPOINT-QR-1",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+
+    assert response.status_code == 200
+    assert response.get_json()["qr_value"] == f'{{"label_id":"{label_id}","v":1}}'
+
+
+def test_pending_union_revalidates_label_id_before_receiving(app):
+    from uuid import uuid4
+
+    from app import db
+    from app.models.scm_articulos import ScmArticulo
+    from app.models.scm_auditoria import ScmOperacion
+    from app.models.scm_catalogos import ScmCapacidad
+    from app.models.scm_inventory_kg import (
+        ScmReservaUnidadKg, ScmRetiroArmadoKg, ScmRetiroArmadoKgItem,
+        ScmUnidadFisicaKg,
+    )
+    from app.models.trabajador import RolOperativo, Trabajador
+    from app.services.scm_mesa_returns import dispatch
+
+    with app.app_context():
+        capability = ScmCapacidad(codigo="RETORNO_RECIBIR", nombre="Retorno Mesa")
+        role = RolOperativo(codigo=f"MESA-{uuid4().hex[:8]}", nombre="Mesa")
+        role.capacidades.append(capability)
+        actor = Trabajador(codigo="ESTACION-2", nombres="Mesa", apellidos="Dos", activo=True)
+        actor.roles.append(role)
+        article = ScmArticulo(
+            codigo=f"PC-UNION-{uuid4().hex[:8]}".upper(), nombre="Pieza unión",
+            clase="PIEZA_COLOR", unidad_inventario="KG",
+        )
+        db.session.add_all([capability, role, actor, article])
+        db.session.flush()
+        units = []
+        for index in (1, 2):
+            unit = ScmUnidadFisicaKg(
+                public_id=uuid4(), codigo=f"UNION-SOURCE-{index}",
+                articulo_scm_id=article.id, estado="ACTIVA",
+                estado_logistico="RETIRADA_ARMADO", estado_calidad="SIN_CONTROL",
+            )
+            db.session.add(unit)
+            db.session.flush()
+            unit.unidad_raiz_id = unit.id
+            operation = ScmOperacion(
+                operation_id=uuid4(), endpoint=f"fixture-union-{index}", actor_id=actor.id,
+                request_sha256=str(index) * 64, response_json={}, estado_http=201,
+            )
+            db.session.add(operation)
+            db.session.flush()
+            withdrawal = ScmRetiroArmadoKg(
+                codigo=f"RET-UNION-{index}", actor_id=actor.id,
+                operation_id=operation.operation_id,
+            )
+            db.session.add(withdrawal)
+            db.session.flush()
+            reservation = ScmReservaUnidadKg(
+                unidad_id=unit.id, cantidad_snapshot_kg="2.000", estado="RETIRADA",
+                actor_id=actor.id, operation_id=operation.operation_id,
+            )
+            db.session.add(reservation)
+            db.session.flush()
+            db.session.add(ScmRetiroArmadoKgItem(
+                retiro_id=withdrawal.id, unidad_id=unit.id,
+                reserva_id=reservation.id, neto_entregado_kg="2.000",
+            ))
+            units.append(unit)
+        db.session.commit()
+
+        pending, status = dispatch(
+            db.session, actor.id, "ESTACION-2", "/unions",
+            {"origenes": [units[0].codigo, units[1].codigo]}, uuid4(),
+        )
+        assert status == 201
+        with pytest.raises(ScmServiceError) as error:
+            dispatch(
+                db.session, actor.id, "ESTACION-2", "/receive",
+                {
+                    "codigo": pending["codigo"], "label_id": str(uuid4()),
+                    "captura": {
+                        "token": "wrong-pending-label", "codigo": pending["codigo"],
+                        "kg": "3.000", "base": "NT", "captured_at": "2026-11-19T10:00:00Z",
+                    },
+                }, uuid4(),
+            )
+        assert error.value.code == "LABEL_NOT_CURRENT"
 
 
 def test_confirmed_receive_operation_replays_even_after_source_state_changes(app):

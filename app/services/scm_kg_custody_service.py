@@ -7,7 +7,7 @@ from decimal import Decimal
 from uuid import UUID, uuid4, uuid5
 
 from flask import current_app
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, case, func, or_, select
 
 from app.models.scm_articulos import ScmArticulo
 from app.models.scm_auditoria import ScmEvento
@@ -458,6 +458,19 @@ def resolve_kg_return(session, *, actor_id, code, operation_id=None):
 
 def _outgoing_identity_dto(session, unit):
     existence = session.get(ScmExistenciaMangaKg, unit.recepcion_vigente_id) if unit.recepcion_vigente_id else None
+    if existence is None or existence.manga_id is None:
+        original = session.get(ScmExistenciaMangaKg, unit.existencia_manga_kg_id) if unit.existencia_manga_kg_id else None
+        if original is not None and original.manga_id is not None and original.estado_logistico != "REVERSADA":
+            existence = original
+    if existence is None or existence.manga_id is None:
+        existence = session.scalar(select(ScmExistenciaMangaKg).where(
+            ScmExistenciaMangaKg.unidad_fisica_kg_id == unit.id,
+            ScmExistenciaMangaKg.manga_id.is_not(None),
+            ScmExistenciaMangaKg.estado_logistico != "REVERSADA",
+        ).order_by(
+            case((ScmExistenciaMangaKg.origen_tipo == "PRODUCCION", 0), else_=1),
+            ScmExistenciaMangaKg.recibida_at.asc(), ScmExistenciaMangaKg.id.asc(),
+        ).limit(1))
     manga = existence.manga if existence is not None else None
     work = effective_work(manga) if manga is not None else None
     operation = getattr(work, "orden_operacion", None)
