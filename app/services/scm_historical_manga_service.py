@@ -301,60 +301,60 @@ def register_historical_mangas(session, *, actor_id, operation_id, data):
             ot.secuencia_siguiente_manga = sequence + 1
             articulo = row.articulo
             historical = ScmMangaHistorica(
-            codigo=code,
-            pesaje_historico_id=row.id,
-            operation_id=operation.operation_id,
-            actor_id=actor.id,
-            trabajo_ot_id=row.trabajo_ot_id,
-            salida_id=row.salida_id,
-            articulo_scm_id=row.articulo_scm_id,
-            ot_id=row.ot_id,
-            ot_codigo=ot.codigo_ot,
-            of_codigo=of_code,
-            secuencia_ot=sequence,
-            articulo_codigo=articulo.codigo,
-            articulo_nombre=articulo.nombre,
-            fecha_local_pesaje=row.fecha_local_pesaje,
-            fecha_operativa=ot.fecha,
-            turno=row.turno,
-            peso_bruto_kg=row.peso_bruto_kg,
-            tara_kg=row.tara_kg,
-            peso_neto_kg=row.peso_neto_kg,
-            fuente_documental_id=row.fuente_documental_id,
-            linea_fuente=row.linea_fuente,
-            motivo=reason,
-            estado_logistico="RETIRADA_ARMADO",
-            fecha_entrega_observada=None,
-        )
+                codigo=code,
+                pesaje_historico_id=row.id,
+                operation_id=operation.operation_id,
+                actor_id=actor.id,
+                trabajo_ot_id=row.trabajo_ot_id,
+                salida_id=row.salida_id,
+                articulo_scm_id=row.articulo_scm_id,
+                ot_id=row.ot_id,
+                ot_codigo=ot.codigo_ot,
+                of_codigo=of_code,
+                secuencia_ot=sequence,
+                articulo_codigo=articulo.codigo,
+                articulo_nombre=articulo.nombre,
+                fecha_local_pesaje=row.fecha_local_pesaje,
+                fecha_operativa=ot.fecha,
+                turno=row.turno,
+                peso_bruto_kg=row.peso_bruto_kg,
+                tara_kg=row.tara_kg,
+                peso_neto_kg=row.peso_neto_kg,
+                fuente_documental_id=row.fuente_documental_id,
+                linea_fuente=row.linea_fuente,
+                motivo=reason,
+                estado_logistico="RETIRADA_ARMADO",
+                fecha_entrega_observada=None,
+            )
             session.add(historical)
             session.flush()
             payload = _response_row(historical)
             created.append(payload)
             session.add(
-            _event(
-                "SCM_MANGA_HISTORICA",
-                historical.id,
-                "RETIRADA_ARMADO",
-                actor,
-                operation,
-                {"before": None, "after": payload},
-            )
+                _event(
+                    "SCM_MANGA_HISTORICA",
+                    historical.id,
+                    "RETIRADA_ARMADO",
+                    actor,
+                    operation,
+                    {"before": None, "after": payload},
+                )
             )
 
         response = {
-        "mangas": created,
-        "operation_id": str(operation.operation_id),
-        "estado_logistico": "RETIRADA_ARMADO",
-        "mutaciones_productivas": {
-            "pesaje_final_creado": False,
-            "inventario_modificado": False,
-            "movimiento_creado": False,
-            "reserva_creada": False,
-            "oa_creada": False,
-            "captura_creada": False,
-            "plan_creado": False,
-        },
-    }
+            "mangas": created,
+            "operation_id": str(operation.operation_id),
+            "estado_logistico": "RETIRADA_ARMADO",
+            "mutaciones_productivas": {
+                "pesaje_final_creado": False,
+                "inventario_modificado": False,
+                "movimiento_creado": False,
+                "reserva_creada": False,
+                "oa_creada": False,
+                "captura_creada": False,
+                "plan_creado": False,
+            },
+        }
         _complete_operation(operation, response)
         session.commit()
         return response
