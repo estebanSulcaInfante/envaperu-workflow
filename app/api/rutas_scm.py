@@ -154,6 +154,9 @@ from app.services.scm_assignment_correction_service import (
     apply_assignment_correction,
     preview_assignment_correction,
 )
+from app.services.scm_historical_weighing_service import (
+    register_historical_documentary_weighing,
+)
 from app.services.scm_production_order_service import (
     adjust_production_plan_targets,
     approve_production_order,
@@ -2161,6 +2164,17 @@ def mangas_reabrir_cierre_accidental(manga_id):
         operation_id=_idempotency_key(),
         data=_json_body(),
     ))
+
+
+@scm_bp.post("/pesajes-historicos-documentales")
+def pesajes_historicos_documentales_registrar():
+    """Capture an audited historical line without creating a weighing fact."""
+    return jsonify(register_historical_documentary_weighing(
+        db.session,
+        actor_id=_actor_id(),
+        operation_id=_idempotency_key(),
+        data=_json_body(),
+    )), 201
 
 
 @scm_bp.post("/mangas/<uuid:manga_id>/cerrar-desde-control")

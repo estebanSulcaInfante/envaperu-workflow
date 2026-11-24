@@ -220,6 +220,7 @@ from app.models.scm_postpesaje_reprint import (
     ScmPostpesajeReprintJob,
     ScmPostpesajeReprintAudit,
 )
+from app.models.scm_pesaje_historico import ScmPesajeHistoricoDocumental
 from app.models.scm_mn31 import ScmClienteMn31, ScmMn31LoteAsignacion
 from app.models.scm_quality import ScmVisitaCalidad
 from app.models.scm_mesa_inventory import (
