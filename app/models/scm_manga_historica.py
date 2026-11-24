@@ -164,6 +164,7 @@ class ScmMangaHistorica(db.Model):
         return {
             "id": str(self.id),
             "codigo": self.codigo,
+            "origen": "PESAJE_HISTORICO_DOCUMENTAL",
             "estado_logistico": self.estado_logistico,
             "pesaje_historico_id": self.pesaje_historico_id,
             "operation_id": str(self.operation_id),
