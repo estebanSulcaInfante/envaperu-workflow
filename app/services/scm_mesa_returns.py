@@ -40,6 +40,7 @@ from app.models.scm_mesa_returns import (
 from app.models.producto import PiezaColor
 from app.models.scm_ot import ScmEtiquetaManga, ScmManga
 from app.models.estacion_pesaje import EstacionPesaje
+from app.services.scm_mesa_zones import ZONE_NAMES
 from app.services.scm_service_support import (
     ScmServiceError,
     acquire_kg_productive_write_lock,

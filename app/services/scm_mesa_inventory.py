@@ -49,6 +49,7 @@ from app.models.scm_mesa_inventory import (
 from app.models.scm_ot import ScmControlPesoManga, ScmCorreccionPesajeManga, ScmEtiquetaManga, ScmPesajeManga
 from app.models.scm_mesa_returns import ScmMesaRetornoUnion
 from app.models.scm_auditoria import ScmOperacion
+from app.services.scm_mesa_zones import ZONES, ZONE_NAMES
 from app.services.scm_service_support import (
     ScmServiceError, acquire_kg_productive_write_lock, load_actor, load_actor_any, required_text,
 )
@@ -58,12 +59,6 @@ from app.services.scm_warehouse_scope_service import assert_location_scope, ware
 QUANTUM = Decimal("0.001")
 STATION_ID = "ESTACION-2"
 SALDO_KEY = "PRODUCCION_KG"
-ZONES = (
-    ("Z-ALMACEN-PIEZAS", "Almacén de piezas general"),
-    ("Z-ALMACEN-ARMADO-3P", "Almacén de armado – 2.º piso"),
-    ("Z-ALMACEN-LLANTAS-3P", "Almacén de llantas – 2.º piso"),
-    ("Z-ALMACEN-ARMADO-4P", "Almacén de armado – 3.er piso"),
-)
 ZONE_IDS = {item[0] for item in ZONES}
 ZONE_NAMES = dict(ZONES)
 
@@ -1185,7 +1180,7 @@ def _review_summary(count, proposal):
     missing = len(closed.get("no_habidas", []))
     return {
         "id": str(count.id), "nombre": count.nombre, "estado": proposal.estado if proposal else count.estado,
-        "zona": count.zona_id, "zona_nombre": dict(ZONES).get(count.zona_id, count.zona_id),
+        "zona": count.zona_id, "zona_nombre": ZONE_NAMES.get(count.zona_id, count.zona_id),
         "piezas": _session_pieces(count), "corte_at": _iso(count.corte_at),
         "esperadas": len(count.esperadas_json or []),
         "encontradas": closed.get("solicitud_revision", {}).get("encontradas_corte", closed.get("cantidad", 0)),

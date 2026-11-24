@@ -21,7 +21,7 @@ from app.models.scm_mesa_inventory import (
     ScmMesaInventarioRevision, ScmMesaInventarioSesion,
 )
 from app.models.trabajador import RolOperativo, Trabajador
-from app.services.scm_mesa_inventory import dispatch, vista_state, vista_state_revision
+from app.services.scm_mesa_inventory import dispatch, label, vista_state, vista_state_conteo, vista_state_revision
 from app.services.scm_kg_custody_service import resolve_kg_outgoing
 from app.services.scm_service_support import ScmServiceError
 from sqlalchemy.exc import IntegrityError
@@ -93,6 +93,27 @@ def _legacy_no_habida(session_id, code, actor_id):
         sesion_id=session_obj.id, manga_id=manga.id, actor_id=actor_id,
     ))
     db.session.commit()
+
+
+def test_rooms_keep_count_ids_and_print_the_correct_floor(app, mesa_actor):
+    actor_id, article_id = mesa_actor
+    rooms = {
+        "Z-ALMACEN-PIEZAS": "Almacén de piezas general",
+        "Z-ALMACEN-ARMADO-3P": "Almacén de armado – 2.º piso",
+        "Z-ALMACEN-LLANTAS-3P": "Almacén de llantas – 2.º piso",
+        "Z-ALMACEN-ARMADO-4P": "Almacén de armado – 3.er piso",
+    }
+    with app.app_context():
+        for read in (vista_state, vista_state_conteo):
+            assert {row["id"]: row["nombre"] for row in read(db.session, actor_id)["zonas"]} == rooms
+        zone = "Z-ALMACEN-ARMADO-4P"
+        old, _ = _call(actor_id, "POST", "/antiguas", {
+            "articulo": article_id, "zona": zone, "clave": "historico-zona",
+        })
+        sticker = label(db.session, actor_id, old["codigo"])
+        assert sticker["zona"] == rooms[zone]
+        assert sticker["zona_id"] == zone
+        assert db.session.query(ScmMesaInventarioManga).filter_by(codigo=old["codigo"]).one().zona_hallazgo == zone
 
 
 def test_state_requires_view_capability(app):
