@@ -17,7 +17,7 @@ from app.models.scm_pesaje_historico import ScmPesajeHistoricoDocumental
 from app.services.scm_service_support import ScmServiceError
 
 
-RENDERER_VERSION = "PESAJE_HISTORICO_COPY_TSPL_1"
+RENDERER_VERSION = "PESAJE_HISTORICO_COPY_TSPL_2"
 
 
 def _hash(value):
@@ -34,6 +34,21 @@ def _hash(value):
 
 def _decimal(value):
     return format(Decimal(value), "f") if value is not None else None
+
+
+def _maquinista(manga):
+    workers = {
+        assignment.trabajador_id: assignment.trabajador
+        for assignment in manga.trabajo.asignaciones_personal
+        if assignment.estado != "CANCELADA"
+    }
+    if not workers:
+        worker = manga.ot.maquinista_previsto
+    elif len(workers) == 1:
+        worker = next(iter(workers.values()))
+    else:
+        return None
+    return worker.nombre_completo if worker else None
 
 
 def get_historical_print_source(session, historical_manga_id):
@@ -91,20 +106,30 @@ def get_historical_print_source(session, historical_manga_id):
         )
 
     source_id = str(manga.id)
+    net = _decimal(document.peso_neto_kg)
     payload = {
-        "document_type": "PESAJE_HISTORICO",
-        "template": {"version": RENDERER_VERSION},
+        "document_type": "POSTPESAJE",
+        "template": {"version": "POSTPESAJE_TSPL_5", "qr_required": False},
         "source_historical_manga_id": source_id,
         "manga_historica_id": source_id,
         "codigo_manga": manga.codigo,
-        "pieza_color": manga.articulo_nombre,
+        "pieza_color": f"{manga.articulo_nombre} ({manga.articulo_codigo})",
         "pieza_color_sku": manga.articulo_codigo,
         "articulo_codigo": manga.articulo_codigo,
         "articulo_nombre": manga.articulo_nombre,
         "fecha_local_pesaje": document.fecha_local_pesaje.isoformat(),
         "fecha_operativa": manga.fecha_operativa.isoformat(),
+        "fecha_ot": manga.fecha_operativa.isoformat(),
+        "ot_cierre": manga.ot_codigo,
+        "of_ot": f"{manga.of_codigo} - {manga.ot_codigo}",
+        "maquinista": _maquinista(manga),
         "turno": document.turno,
-        "peso_neto_real_kg": _decimal(document.peso_neto_kg),
+        "peso_neto_real_kg": net,
+        "aporte_desde_control_anterior_kg": net,
+        "cantidad_confirmada_un": None,
+        # El renderer normal usa esta variante para una emisión de KG. El
+        # valor de unidades se conserva vacío en la evidencia.
+        "fuente_cantidad": "RESPONSABLE_ARMADO",
         "peso_bruto_kg": _decimal(document.peso_bruto_kg),
         "tara_kg": _decimal(document.tara_kg),
         "of_codigo": manga.of_codigo,

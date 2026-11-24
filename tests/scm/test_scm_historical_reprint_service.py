@@ -96,7 +96,13 @@ def test_historical_preview_confirm_claim_requires_opt_in_and_has_documentary_pa
         assert preview["renderer_version"] == HISTORICAL_RENDERER_VERSION
         assert preview["items"][0]["source_label_id"] is None
         payload = preview["items"][0]["source_payload"]
-        assert payload["document_type"] == "PESAJE_HISTORICO"
+        assert payload["document_type"] == "POSTPESAJE"
+        assert payload["template"]["version"] == "POSTPESAJE_TSPL_5"
+        assert payload["origen"] == "PESAJE_HISTORICO_DOCUMENTAL"
+        assert payload["fecha_ot"] == historical["fecha_operativa"]
+        assert payload["ot_cierre"] == historical["ot_codigo"]
+        assert payload["cantidad_confirmada_un"] is None
+        assert payload["aporte_desde_control_anterior_kg"] == historical["peso_neto_kg"]
         assert payload["peso_neto_real_kg"] == historical["peso_neto_kg"]
         assert payload["fecha_local_pesaje"] == historical["fecha_local_pesaje"]
         assert payload["fecha_operativa"] == historical["fecha_operativa"]
