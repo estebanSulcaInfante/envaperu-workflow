@@ -60,11 +60,12 @@ STATION_ID = "ESTACION-2"
 SALDO_KEY = "PRODUCCION_KG"
 ZONES = (
     ("Z-ALMACEN-PIEZAS", "Almacén de piezas general"),
-    ("Z-ALMACEN-ARMADO-3P", "Almacén de armado – 3.er piso"),
-    ("Z-ALMACEN-LLANTAS-3P", "Almacén de llantas – 3.er piso"),
-    ("Z-ALMACEN-ARMADO-4P", "Almacén de armado – 4.º piso"),
+    ("Z-ALMACEN-ARMADO-3P", "Almacén de armado – 2.º piso"),
+    ("Z-ALMACEN-LLANTAS-3P", "Almacén de llantas – 2.º piso"),
+    ("Z-ALMACEN-ARMADO-4P", "Almacén de armado – 3.er piso"),
 )
 ZONE_IDS = {item[0] for item in ZONES}
+ZONE_NAMES = dict(ZONES)
 
 
 def _now():
@@ -981,6 +982,8 @@ def _manga_payload(manga):
         "pieza": article.nombre if article else None,
         "color": _article_color(article),
         "zona": manga.zona_hallazgo,
+        "zona_id": manga.zona_hallazgo,
+        "zona_nombre": ZONE_NAMES.get(manga.zona_hallazgo, manga.zona_hallazgo),
         "zona_hallazgo": manga.zona_hallazgo,
         "estado": manga.estado,
         "bruto": _fmt(manga.bruto_kg),
@@ -2024,7 +2027,9 @@ def label(session, actor_id, codigo):
     _actor(session, actor_id, "INVENTARIO_VER")
     manga = _manga_by_code(session, codigo)
     payload = _manga_payload(manga)
-    return {"codigo": payload["codigo"], "pieza": payload["pieza"], "color": payload["color"], "zona": payload["zona"], "neto": payload["neto"], "bruto": payload["bruto"], "tara": payload["tara"]}
+    return {"codigo": payload["codigo"], "pieza": payload["pieza"], "color": payload["color"],
+            "zona": payload["zona_nombre"], "zona_id": payload["zona_id"], "neto": payload["neto"],
+            "bruto": payload["bruto"], "tara": payload["tara"]}
 
 
 def _open_session(session, actor_id, data, operation_id):

@@ -45,6 +45,20 @@ from app.services.scm_service_support import (
     acquire_kg_productive_write_lock,
     load_actor,
 )
+
+
+ZONE_NAMES = {
+    "Z-ALMACEN-PIEZAS": "Almacén de piezas general",
+    "Z-ALMACEN-ARMADO-3P": "Almacén de armado – 2.º piso",
+    "Z-ALMACEN-LLANTAS-3P": "Almacén de llantas – 2.º piso",
+    "Z-ALMACEN-ARMADO-4P": "Almacén de armado – 3.er piso",
+}
+
+
+def _zone_payload(zone):
+    return {"zona": ZONE_NAMES.get(zone, zone), "zona_id": zone}
+
+
 from app.services.scm_warehouse_scope_service import assert_location_scope
 
 
@@ -506,11 +520,12 @@ def label(session, actor_id, codigo):
     pending = session.scalar(select(ScmMesaRetornoUnion).where(ScmMesaRetornoUnion.codigo == code).order_by(ScmMesaRetornoUnion.ciclo.desc()))
     if pending is not None:
         return {"codigo": pending.codigo, "pieza": pending.articulo.nombre if pending.articulo else None, "pieza_codigo": pending.pieza_color_sku, "color": pending.color,
-                "zona": pending.zona_hallazgo, "neto": _fmt(pending.neto_kg), "bruto": _fmt(pending.bruto_kg), "tara": _fmt(pending.tara_kg)}
+                **_zone_payload(pending.zona_hallazgo), "neto": _fmt(pending.neto_kg), "bruto": _fmt(pending.bruto_kg), "tara": _fmt(pending.tara_kg)}
     unit = _unit_by_code(session, code)
     if unit is None:
         raise ScmServiceError("QR_NOT_FOUND", "La identidad de retorno no existe.", status_code=404)
-    return _unit_label_payload(unit)
+    payload = _unit_label_payload(unit)
+    return {**payload, **_zone_payload(payload.get("zona"))} if payload.get("zona") else payload
 
 
 def _create_union(session, actor_id, station_id, data, operation_id):
