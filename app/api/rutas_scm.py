@@ -157,6 +157,13 @@ from app.services.scm_assignment_correction_service import (
 from app.services.scm_historical_weighing_service import (
     register_historical_documentary_weighing,
 )
+from app.services.scm_historical_kg_promotion_service import (
+    validate_historical_documentary_weighing,
+)
+from app.services.scm_report_reassignment_service import (
+    apply_report_reassignment,
+    get_report_reassignment,
+)
 from app.services.scm_production_order_service import (
     adjust_production_plan_targets,
     approve_production_order,
@@ -2172,6 +2179,36 @@ def pesajes_historicos_documentales_registrar():
     return jsonify(register_historical_documentary_weighing(
         db.session,
         actor_id=_actor_id(),
+        operation_id=_idempotency_key(),
+        data=_json_body(),
+    )), 201
+
+
+@scm_bp.get("/mangas/<uuid:manga_id>/correccion-reporte-retiro")
+def mangas_correccion_reporte_retiro_detalle(manga_id):
+    return jsonify(get_report_reassignment(
+        db.session,
+        actor_id=_actor_id(),
+        manga_id=manga_id,
+    ))
+
+
+@scm_bp.post("/pesajes-historicos-documentales/validaciones")
+def pesajes_historicos_documentales_validar():
+    return jsonify(validate_historical_documentary_weighing(
+        db.session,
+        actor_id=_actor_id(),
+        operation_id=_idempotency_key(),
+        data=_json_body(),
+    )), 201
+
+
+@scm_bp.post("/mangas/<uuid:manga_id>/correcciones-reporte-retiro")
+def mangas_correccion_reporte_retiro_aplicar(manga_id):
+    return jsonify(apply_report_reassignment(
+        db.session,
+        actor_id=_actor_id(),
+        manga_id=manga_id,
         operation_id=_idempotency_key(),
         data=_json_body(),
     )), 201

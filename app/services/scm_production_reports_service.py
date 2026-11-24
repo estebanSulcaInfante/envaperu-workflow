@@ -27,6 +27,7 @@ from sqlalchemy.orm import noload, selectinload
 
 from app.models.registro import RegistroDiarioProduccion
 from app.models.scm_auditoria import ScmEvento
+from app.models.scm_correccion_reporte_retiro_kg import ScmCorreccionReporteRetiroKg
 from app.models.scm_ot import (
     ScmAnulacionPesajeManga,
     ScmControlPesoManga,
@@ -51,6 +52,9 @@ from app.models.molde import Molde
 from app.services.scm_production_observability_service import _text
 from app.services.scm_service_support import ScmServiceError, load_actor
 from app.services.scm_manga_assignment_projection import effective_work, effective_work_for_segment
+from app.services.scm_historical_kg_reports import (
+    documentary_history_rows, documentary_total, documentary_weights_by_work,
+)
 
 
 KG = Decimal("0.001")
@@ -631,6 +635,7 @@ def _load_rows(session, filters=None, *, order_states=None, exclude_annulled_run
         run["ots"].append(ot)
         work_ids.add(work.id)
         ot_ids.add(ot.id)
+    documentary_by_work = documentary_weights_by_work(session, work_ids)
     snapshot_mold_ids = {
         getattr(color_work, "molde_codigo_snapshot", None)
         for _work, color_work, _ot in work_rows
@@ -720,6 +725,15 @@ def _load_rows(session, filters=None, *, order_states=None, exclude_annulled_run
     _associate_mangas_to_runs(runs, unique_mangas)
 
     weighing_rows = session.scalars(select(ScmPesajeManga).where(ScmPesajeManga.manga_id.in_(list(unique_mangas)))).all() if unique_mangas else []
+    report_corrections = {
+        entry.manga_id: entry
+        for entry in session.scalars(
+            select(ScmCorreccionReporteRetiroKg).where(
+                ScmCorreccionReporteRetiroKg.manga_id.in_(unique_mangas),
+                ScmCorreccionReporteRetiroKg.estado == "APLICADA",
+            )
+        )
+    } if unique_mangas else {}
     weighing_ids = [item.id for item in weighing_rows]
     corrections = session.scalars(
         select(ScmCorreccionPesajeManga).where(
@@ -824,6 +838,19 @@ def _load_rows(session, filters=None, *, order_states=None, exclude_annulled_run
             )
             open_kg = reference_kg if final is None and control_allowed else None
             manga._report_final_kg = final
+            report_correction = report_corrections.get(manga.id)
+            # Only this exact final is reattributed. A subsequent physical
+            # correction/reopening must not reuse a stale documentary overlay.
+            manga._report_retiro_destination = (
+                report_correction.destino_trabajo_ot_id
+                if report_correction is not None
+                and current_weighing is not None
+                and report_correction.pesaje_id == current_weighing.id
+                and current_weighing.id not in correction_by_weight
+                and final is not None
+                and (report_correction.evidencia_json or {}).get("peso_neto_kg") == f"{final:.3f}"
+                else None
+            )
             manga._report_original_final_kg = (
                 _d(getattr(current_weighing, "peso_fisico_neto_kg", None))
                 if current_weighing is not None
@@ -870,6 +897,10 @@ def _load_rows(session, filters=None, *, order_states=None, exclude_annulled_run
         responsible = ot.responsable.nombre_completo if ot is not None and ot.responsable else None
         record = {
             **run,
+            "documentary_weights_by_work": {
+                item["work"].id: documentary_by_work[item["work"].id]
+                for item in contexts if item["work"].id in documentary_by_work
+            },
             "ot": ot,
             "work": work,
             "color_work": color_work,
@@ -898,6 +929,12 @@ def _matches(run, filters):
         for manga in run["mangas"].values()
         for value in (getattr(manga, "articulo_nombre_snapshot", None), manga.articulo_codigo_snapshot)
     ]
+    article_values.extend(
+        str(value or "").lower()
+        for records in run.get("documentary_weights_by_work", {}).values()
+        for row in records
+        for value in (row.articulo.nombre, row.articulo.codigo)
+    )
     contexts = run.get("contexts") or ([{"work": run.get("work"), "color_work": run.get("color_work"), "ot": ot}] if ot else [])
     if contexts and not any(filters["fecha_desde"] <= item["ot"].fecha <= filters["fecha_hasta"] for item in contexts):
         return False
@@ -1103,6 +1140,13 @@ def list_production_progress(session, *, actor_id, filters=None):
     items = []
     for run in runs:
         final, opened, measured, total, known, objective = _run_manga_values(run)
+        documental, document_count = documentary_total(
+            run, {context["work"].id for context in run.get("contexts", ())}
+        ) if visible else (Decimal(0), 0)
+        if document_count:
+            final = (final or Decimal(0)) + documental
+            opened = opened or Decimal(0)
+            measured = (measured or Decimal(0)) + documental
         if not visible:
             final = opened = measured = None
             known = 0
@@ -1150,6 +1194,8 @@ def list_production_progress(session, *, actor_id, filters=None):
             "kg_medidos_efectivos": _n(measured),
             "avance_medido_kg": _n(measured),
             "peso_fisico_kg": _n(physical_kg),
+            "kg_finalizados_documentales": _n(documental) if visible else None,
+            "registros_documentales": document_count,
             "restante_kg": _n(remaining),
             "porcentaje": _n(percent),
             "mangas": {"total": total, "conocidas": known},
@@ -1353,6 +1399,13 @@ def _progress_tv_breakdown(run, article_id, unit):
         elif net is not None or open_net is not None:
             incomplete = True
             attribution_reasons.add(KG_WITHOUT_UN_SEGMENTS_REASON)
+    documental, document_count = (
+        documentary_total(run, work_ids, article_id=article_id)
+        if unit == "KG" else (Decimal(0), 0)
+    )
+    if document_count:
+        final_total += documental
+        evidence = True
     if mangas_pending or mangas_pending_un:
         incomplete = True
     return {
@@ -1360,6 +1413,8 @@ def _progress_tv_breakdown(run, article_id, unit):
         "en_proceso": open_total if evidence and unit == "KG" else None,
         "medido": final_total + open_total if evidence else None,
         "fisico_observado": observed_total if physical_observed_present else None,
+        "documentales": documental,
+        "registros_documentales": document_count,
         "mangas_total": mangas_total,
         "mangas_conocidas": mangas_known,
         "pendientes_sin_peso": mangas_pending,
@@ -1857,6 +1912,8 @@ def list_production_progress_tv(session, *, actor_id, filters=None):
                     "finalizados_kg": _n(kg_breakdown.get("finalizados")),
                     "en_proceso_kg": _n(kg_breakdown.get("en_proceso")),
                     "avance_medido_kg": _n(kg_breakdown.get("medido")),
+                    "kg_finalizados_documentales": _n(kg_breakdown.get("documentales")),
+                    "registros_documentales": kg_breakdown.get("registros_documentales", 0),
                     "pendientes_sin_peso": actual_breakdown.get("pendientes_sin_peso", 0),
                     "pendientes_sin_cantidad_un": actual_breakdown.get("pendientes_sin_cantidad_un", 0),
                     "mangas_total": actual_breakdown.get("mangas_total", 0),
@@ -1974,9 +2031,20 @@ def _history_rows(runs, groups, filters=None):
             segments = manga._report_segments
             if getattr(manga, "_report_weight_corrected", False):
                 segments = _project_corrected_kg_segments(segments, net)
-            valid = _segment_conciliates(segments, net)
+            report_destination = getattr(manga, "_report_retiro_destination", None)
+            valid = report_destination is None and _segment_conciliates(segments, net)
             segment_values = []
-            if valid:
+            if report_destination is not None:
+                context = next((
+                    item for item in run["contexts"]
+                    if item["work"].id == report_destination
+                ), None)
+                # Explicitly excluded by this filter (including queries for
+                # the origin). Never fall back to the custody context here.
+                if context is None or not _context_matches(run, context, manga, filters):
+                    continue
+                segment_values.append((run, context, net, None))
+            elif valid:
                 for segment in segments:
                     if segment.id in seen_segments:
                         continue
@@ -2069,6 +2137,12 @@ def _group_history_rows(rows, normalized):
             item["PIEZA_NOMBRE"] = row.get("PIEZA_NOMBRE")
         manga_id = row.get("_manga_id")
         item["SUBTOTAL_CONOCIDO_KG"] += _d(row.get("SUBTOTAL_CONOCIDO_KG")) or Decimal("0")
+        if row.get("_documentary_id"):
+            item["SUBTOTAL_DOCUMENTAL_KG"] = (
+                item.get("SUBTOTAL_DOCUMENTAL_KG", Decimal(0))
+                + _d(row["SUBTOTAL_DOCUMENTAL_KG"])
+            )
+            item["REGISTROS_DOCUMENTALES"] = item.get("REGISTROS_DOCUMENTALES", 0) + 1
         if row.get("P_TEORICO_KG") is not None:
             item["_has_theoretical_evidence"] = True
         if row.get("SUBTOTAL_TEORICO_KG") is not None:
@@ -2091,6 +2165,8 @@ def _group_history_rows(rows, normalized):
         item["P_UNITARIO_G"] = _n(weighted / qty) if qty else None
         item["PESO_KG"] = None if item.pop("_has_unknown") else _n(item["PESO_KG"])
         item["SUBTOTAL_CONOCIDO_KG"] = _n(item["SUBTOTAL_CONOCIDO_KG"])
+        if "SUBTOTAL_DOCUMENTAL_KG" in item:
+            item["SUBTOTAL_DOCUMENTAL_KG"] = _n(item["SUBTOTAL_DOCUMENTAL_KG"])
         item["SUBTOTAL_TEORICO_KG"] = _n(item["SUBTOTAL_TEORICO_KG"]) if item.pop("_has_theoretical_subtotal") else None
         item["P_TEORICO_KG"] = _n(item["P_TEORICO_KG"]) if item.pop("_has_theoretical_evidence") else None
         color_identities = item.pop("_color_identities")
@@ -2143,11 +2219,16 @@ def _history_aggregate(rows, groups, measures):
     has_theoretical = False
     complete = True
     manga_keys = set()
+    documental = Decimal(0)
+    document_ids = set()
     fallback_manga_key = 0
     for row in rows:
         known = bool(row.get("_known", True)) and row.get("PESO_KG") is not None
         complete = complete and known
-        if known:
+        if row.get("_documentary_id"):
+            document_ids.add(row["_documentary_id"])
+            documental += _d(row["SUBTOTAL_DOCUMENTAL_KG"])
+        elif known:
             manga_id = row.get("_manga_id")
             if manga_id is None:
                 fallback_manga_key += 1
@@ -2173,6 +2254,9 @@ def _history_aggregate(rows, groups, measures):
     item["coverage"] = "COMPLETA" if complete else "INCOMPLETA"
     item["PESO_KG"] = _n(peso) if complete else None
     item["SUBTOTAL_CONOCIDO_KG"] = _n(subtotal_conocido)
+    if document_ids:
+        item["SUBTOTAL_DOCUMENTAL_KG"] = _n(documental)
+        item["REGISTROS_DOCUMENTALES"] = len(document_ids)
     item["SUBTOTAL_TEORICO_KG"] = _n(subtotal_teorico) if has_theoretical_subtotal else None
     item["P_TEORICO_KG"] = _n(theoretical) if has_theoretical else None
     item["P_UNITARIO_G"] = _n(unit_weight / unit_qty) if unit_qty else None
@@ -2191,6 +2275,8 @@ def _select_history_measures(item, measures):
             item.pop(measure, None)
     if "PESO_KG" not in selected:
         item.pop("SUBTOTAL_CONOCIDO_KG", None)
+        item.pop("SUBTOTAL_DOCUMENTAL_KG", None)
+        item.pop("REGISTROS_DOCUMENTALES", None)
     if "P_TEORICO_KG" not in selected:
         item.pop("SUBTOTAL_TEORICO_KG", None)
 
@@ -2268,17 +2354,34 @@ def list_production_history(session, *, actor_id, filters=None):
     visible = actor.tiene_capacidad("MANGA_PESAJE_VER")
     runs = _load_rows(session, normalized)
     rows = _history_rows(runs, normalized["groups"], normalized) if visible else []
+    if visible:
+        rows.extend(documentary_history_rows(
+            runs, normalized,
+            matches=_context_matches,
+            dimensions=lambda run, context, subject: {
+                key: _context_group_value(run, context, key, subject) for key in GROUP_OPTIONS
+            },
+            mold=_context_mold_identity,
+            article_identity=_canonical_article_identity,
+        ))
     items = _group_history_rows(rows, normalized)
     selected = set(normalized["measures"])
     for item in items:
         _select_history_measures(item, selected)
     dedup_known = defaultdict(Decimal)
     for row in rows:
-        dedup_known[row.get("_manga_id")] += _d(row.get("SUBTOTAL_CONOCIDO_KG")) or Decimal("0")
+        source_key = row.get("_documentary_id") or row.get("_manga_id")
+        dedup_known[source_key] += _d(row.get("SUBTOTAL_CONOCIDO_KG")) or Decimal("0")
     subtotal_known = sum(dedup_known.values(), Decimal("0"))
     payload = {"items": items, "grouping_options": list(GROUP_OPTIONS), "measure_options": list(MEASURE_OPTIONS), "measures": normalized["measures"], "grouped_by": normalized["groups"], "subtotal_conocido_kg": _n(subtotal_known), "filters": {key: value.isoformat() if isinstance(value, date) else value for key, value in normalized.items() if key not in {"groups", "measures"}}, "visibilidad": {"pesaje": visible}}
     if "PESO_KG" not in selected:
         payload.pop("subtotal_conocido_kg", None)
+    elif visible:
+        docs = [row for row in rows if row.get("_documentary_id")]
+        payload["subtotal_documental_kg"] = _n(sum(
+            (_d(row["SUBTOTAL_DOCUMENTAL_KG"]) for row in docs), Decimal(0)
+        ))
+        payload["registros_documentales"] = len(docs)
     include_hierarchy = str((filters or {}).get("incluir_jerarquia", "")).strip().lower() in {"1", "true", "yes", "si"}
     if include_hierarchy:
         hierarchy, summary = _history_hierarchy(rows, normalized["groups"], normalized["measures"])
@@ -2319,6 +2422,8 @@ def generate_production_history_xlsx(session, *, actor_id, filters=None):
     headers += list(payload["measures"])
     if "PESO_KG" in payload["measures"]:
         headers.append("SUBTOTAL_CONOCIDO_KG")
+        if payload.get("registros_documentales"):
+            headers.extend(("SUBTOTAL_DOCUMENTAL_KG", "REGISTROS_DOCUMENTALES"))
     if "P_TEORICO_KG" in payload["measures"]:
         headers.append("SUBTOTAL_TEORICO_KG")
     headers.append("coverage")
