@@ -1,15 +1,17 @@
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 
 from app import db
+from app.models.registro import RegistroDiarioProduccion
 from app.services.scm_historical_kg_promotion_service import validate_historical_documentary_weighing
 from app.services.scm_historical_manga_service import register_historical_mangas
 from app.services.scm_kg_custody_service import resolve_kg_outgoing, resolve_kg_return
-from app.services.scm_ot_service import _manga_code
+from app.models.scm_ot import ScmPesajeManga
+from app.services.scm_ot_service import _manga_code, get_ot
 from app.services.scm_production_reports_service import list_production_history
 from app.services.scm_service_support import ScmServiceError
-from app.services.scm_weighing_service import resolve_manga_web_ficha
+from app.services.scm_weighing_service import get_manga_weighing, resolve_manga_web_ficha
 from test_scm_historical_kg_promotion_service import _command, _grant, _prepare
 
 
@@ -57,6 +59,20 @@ def test_historical_manga_is_searchable_by_code_with_weight_and_no_physical_acti
         assert ficha["regularizacion_historica"]["linea_fuente"] == document.linea_fuente
         assert ficha["regularizacion_historica"]["estado_entrega"] == "ENTREGA_ARMADO_DOCUMENTADA"
         assert ficha["acciones"] == {}
+        ot_public_id = db.session.get(RegistroDiarioProduccion, document.ot_id).public_id
+        ot = get_ot(db.session, actor_id=actor.id, public_id=ot_public_id)["ot"]
+        work = next(work for work in ot["trabajos_color"] if work["id"] == str(document.trabajo_ot_id))
+        row = work["mangas_regularizadas"][0]
+        assert row["public_id"] == manga["id"]
+        assert row["kg_medido"] == "23.400"
+        assert row["estado"] == "RETIRADA_ARMADO"
+        assert all(existing["public_id"] != manga["id"] for existing in work["mangas"])
+        weighing = get_manga_weighing(db.session, actor_id=actor.id, manga_id=UUID(manga["id"]))
+        assert weighing["regularizado"] is True
+        assert weighing["vigente"]["fecha_local_pesaje"] == "2026-08-11"
+        assert weighing["vigente"]["tara_kg"] == "0.000"
+        assert weighing["vigente"]["pesada_at"] is None
+        assert ScmPesajeManga.query.count() == 0
         history = list_production_history(db.session, actor_id=actor.id, filters={
             "agrupar": "OT", "fecha_desde": "2026-08-11", "fecha_hasta": "2026-08-11",
         })

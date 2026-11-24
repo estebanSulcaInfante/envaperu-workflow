@@ -7,6 +7,7 @@ from app.services.scm_postpesaje_reprint_service import (
     claim_reprint_job,
     confirm_reprint,
     get_reprint_request,
+    list_historical_reprint_stations,
     list_station_reprint_jobs,
     preview_reprint,
 )
@@ -54,6 +55,14 @@ def postpesaje_reprint_request(request_id):
         return _error(exc)
 
 
+@postpesaje_reprint_bp.get("/reimpresiones-postpesaje/estaciones-historicas")
+def postpesaje_historical_stations():
+    try:
+        return jsonify(list_historical_reprint_stations(db.session, actor_id=_actor_id()))
+    except ScmServiceError as exc:
+        return _error(exc)
+
+
 def _station_matches(station_id):
     authenticated = getattr(g, "authenticated_station", None)
     if authenticated is None or authenticated.station_id != str(station_id):
@@ -71,7 +80,12 @@ def station_postpesaje_reprint_jobs(station_id):
     if str(query_station) != str(station_id):
         return jsonify({"code": "STATION_MISMATCH", "message": "station_id no coincide con la ruta."}), 400
     try:
-        return jsonify(list_station_reprint_jobs(db.session, station_id=station_id, limit=request.args.get("limit", 20)))
+        return jsonify(list_station_reprint_jobs(
+            db.session,
+            station_id=station_id,
+            limit=request.args.get("limit", 20),
+            supported_renderer=request.args.get("supported_renderer"),
+        ))
     except ScmServiceError as exc:
         return _error(exc)
 
@@ -89,7 +103,13 @@ def station_postpesaje_reprint_job_claim(station_id, job_id):
             attempt_id = UUID(str(body.get("attempt_id")))
         except (TypeError, ValueError, AttributeError) as exc:
             raise ScmServiceError("INVALID_UUID", "attempt_id debe ser UUID valido.", status_code=422) from exc
-        return jsonify(claim_reprint_job(db.session, station_id=station_id, job_id=job_id, attempt_id=attempt_id))
+        return jsonify(claim_reprint_job(
+            db.session,
+            station_id=station_id,
+            job_id=job_id,
+            attempt_id=attempt_id,
+            supported_renderer=request.args.get("supported_renderer"),
+        ))
     except ScmServiceError as exc:
         return _error(exc)
 

@@ -66,6 +66,11 @@ class Config:
     POSTPESAJE_REPRINT_ENABLED = (
         os.getenv('POSTPESAJE_REPRINT_ENABLED', 'false').strip().lower() == 'true'
     )
+    POSTPESAJE_HISTORICAL_STATION_IDS = tuple(
+        station_id.strip()
+        for station_id in os.getenv('POSTPESAJE_HISTORICAL_STATION_IDS', '').split(',')
+        if station_id.strip()
+    )
     SCM_RECEPCION_ENABLED = (
         os.getenv('SCM_RECEPCION_ENABLED', 'false').lower() == 'true'
     )

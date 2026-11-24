@@ -60,6 +60,7 @@ from app.services.scm_alert_service import (
 )
 from app.services.scm_color_identity import serialize_color_identity
 from app.services.scm_postpesaje_identity import build_postpesaje_identity
+from app.services.scm_regularized_weighing_projection import get_regularized_final_weighing
 from app.services.scm_service_support import (
     ScmServiceError,
     acquire_kg_productive_write_lock,
@@ -3574,6 +3575,9 @@ def get_manga_weighing(session, *, actor_id, manga_id):
         select(ScmManga).where(ScmManga.public_id == manga_id)
     )
     if manga is None:
+        regularized = get_regularized_final_weighing(session, manga_id)
+        if regularized is not None:
+            return regularized
         raise ScmServiceError(
             "MANGA_NOT_FOUND", "La manga no existe.", status_code=404
         )

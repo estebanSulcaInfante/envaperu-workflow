@@ -70,6 +70,17 @@ class ScmPostpesajeReprintItem(db.Model):
         db.UniqueConstraint(
             "request_id", "source_label_id", name="uq_scm_postpesaje_reprint_item_source"
         ),
+        db.UniqueConstraint(
+            "request_id", "source_historical_manga_id",
+            name="uq_scm_postpesaje_reprint_item_historical_source",
+        ),
+        db.CheckConstraint(
+            "(source_label_id IS NOT NULL AND source_historical_manga_id IS NULL "
+            "AND manga_id IS NOT NULL AND weighing_id IS NOT NULL) OR "
+            "(source_label_id IS NULL AND source_historical_manga_id IS NOT NULL "
+            "AND manga_id IS NULL AND weighing_id IS NULL)",
+            name="ck_scm_postpesaje_reprint_item_source_shape",
+        ),
     )
 
     item_id = db.Column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -79,12 +90,21 @@ class ScmPostpesajeReprintItem(db.Model):
         nullable=False,
     )
     sequence = db.Column(db.Integer, nullable=False)
-    source_label_id = db.Column(Uuid(as_uuid=True), nullable=False)
+    source_label_id = db.Column(Uuid(as_uuid=True), nullable=True)
+    source_historical_manga_id = db.Column(
+        Uuid(as_uuid=True),
+        db.ForeignKey(
+            "scm_manga_historica.id",
+            name="fk_scm_postpesaje_reprint_item_historical_manga",
+            ondelete="RESTRICT",
+        ),
+        nullable=True,
+    )
     manga_id = db.Column(
-        db.Integer, db.ForeignKey("scm_manga.id", ondelete="RESTRICT"), nullable=False
+        db.Integer, db.ForeignKey("scm_manga.id", ondelete="RESTRICT"), nullable=True
     )
     weighing_id = db.Column(
-        db.Integer, db.ForeignKey("scm_pesaje_manga.id", ondelete="RESTRICT"), nullable=False
+        db.Integer, db.ForeignKey("scm_pesaje_manga.id", ondelete="RESTRICT"), nullable=True
     )
     copies = db.Column(db.Integer, nullable=False)
     source_payload_hash = db.Column(db.String(64), nullable=False)

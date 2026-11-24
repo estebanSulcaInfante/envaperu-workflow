@@ -94,6 +94,7 @@ from app.services.scm_manga_assignment_projection import (
     effective_work,
 )
 from app.services.scm_process_resolution import resolve_order_process
+from app.services.scm_regularized_weighing_projection import attach_regularized_weighings
 
 
 def _json_hash(value):
@@ -5320,7 +5321,7 @@ def get_ot(session, *, actor_id, public_id, view=None):
     if view_mode == "calidad":
         _load_quality_read_actor(session, actor_id)
     else:
-        load_actor(session, actor_id, capability="OT_VER")
+        actor = load_actor(session, actor_id, capability="OT_VER")
     statement = select(RegistroDiarioProduccion).where(
         RegistroDiarioProduccion.public_id == public_id
     )
@@ -5363,7 +5364,10 @@ def get_ot(session, *, actor_id, public_id, view=None):
         )
     if view_mode == "calidad":
         return {"ot": _quality_ot_payload(session, ot=ot, actor_id=actor_id)}
-    return {"ot": _serialize_ot(ot)}
+    payload = _serialize_ot(ot)
+    if actor.tiene_capacidad("MANGA_PESAJE_VER"):
+        attach_regularized_weighings(session, ot_id=ot.id, payload=payload)
+    return {"ot": payload}
 
 
 def _quality_ot_payload(session, *, ot, actor_id):

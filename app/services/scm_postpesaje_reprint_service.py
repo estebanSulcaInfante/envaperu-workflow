@@ -35,10 +35,16 @@ from app.models.estacion_pesaje import EstacionPesaje
 from app.services.scm_service_support import ScmServiceError, load_actor
 from app.services.scm_manga_assignment_projection import effective_work
 from app.services.scm_postpesaje_identity import validate_stored_identity
+from app.services.scm_historical_print_source import (
+    RENDERER_VERSION as HISTORICAL_RENDERER_VERSION,
+    get_historical_print_source,
+)
 
 
 CAPABILITY = "MANGA_ETIQUETA_POST_REIMPRIMIR"
 RENDERER_VERSION = "POSTPESAJE_COPY_TSPL_1"
+JOB_KIND = "POSTPESAJE_COPY"
+HISTORICAL_JOB_KIND = "PESAJE_HISTORICO_COPY"
 FINAL_JOB_STATES = {"ACK_ACCEPTED", "ACK_NOT_EMITTED", "ACK_UNCERTAIN", "BLOCKED_SOURCE"}
 HASH_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
@@ -242,6 +248,37 @@ def _station(session, station_id):
     return station
 
 
+def _historical_station_enabled(station):
+    return (
+        station.estado_admin == "ACTIVA"
+        and station.station_id in current_app.config["POSTPESAJE_HISTORICAL_STATION_IDS"]
+    )
+
+
+def _require_historical_station(station):
+    if not _historical_station_enabled(station):
+        raise ScmServiceError(
+            "HISTORICAL_STATION_NOT_ENABLED",
+            "La estación no está habilitada para comprobantes históricos.",
+            status_code=409,
+        )
+
+
+def list_historical_reprint_stations(session, *, actor_id):
+    _ensure_enabled()
+    load_actor(session, actor_id, capability=CAPABILITY)
+    stations = session.scalars(
+        select(EstacionPesaje).where(
+            EstacionPesaje.station_id.in_(current_app.config["POSTPESAJE_HISTORICAL_STATION_IDS"]),
+            EstacionPesaje.estado_admin == "ACTIVA",
+        ).order_by(EstacionPesaje.codigo)
+    )
+    return {"items": [
+        {"station_id": station.station_id, "codigo": station.codigo, "nombre": station.nombre}
+        for station in stations
+    ]}
+
+
 def _normalized_items(session, raw_items, station_id):
     if not isinstance(raw_items, list) or not raw_items or len(raw_items) > 50:
         raise ScmServiceError("ITEMS_REQUIRED", "items debe contener entre 1 y 50 elementos.", status_code=422)
@@ -250,53 +287,129 @@ def _normalized_items(session, raw_items, station_id):
     for index, raw in enumerate(raw_items, start=1):
         if not isinstance(raw, dict):
             raise ScmServiceError("ITEM_INVALID", "Cada item debe ser un objeto.", status_code=422)
-        label_id = _uuid(raw.get("source_label_id"), "source_label_id")
-        pesaje_id = _uuid(raw.get("pesaje_id"), "pesaje_id")
-        if label_id in seen:
-            raise ScmServiceError("ITEM_DUPLICATE", "No se puede repetir source_label_id.", status_code=422)
-        seen.add(label_id)
+        unknown = sorted(set(raw) - {"source_label_id", "pesaje_id", "manga_historica_id", "copias", "copies"})
+        if unknown:
+            raise ScmServiceError(
+                "UNKNOWN_FIELDS",
+                "El item contiene campos no reconocidos.",
+                status_code=422,
+                details={"fields": unknown},
+            )
+        has_normal = raw.get("source_label_id") is not None or raw.get("pesaje_id") is not None
+        has_historical = raw.get("manga_historica_id") is not None
+        if has_normal == has_historical:
+            raise ScmServiceError(
+                "ITEM_SOURCE_EXCLUSIVE",
+                "Cada item debe usar exactamente una fuente normal o manga_historica_id.",
+                status_code=422,
+            )
         copies = _copies(raw.get("copias", raw.get("copies")))
-        label, manga, weighing, correction, payload, snapshot = _source(session, label_id, pesaje_id)
-        items.append({
-            "sequence": index,
-            "source_label_id": label_id,
-            "manga_id": manga.id,
-            "manga_public_id": str(manga.public_id),
-            "manga_codigo": manga.codigo,
-            "weighing_id": weighing.id,
-            "weighing_public_id": str(weighing.public_id),
-            "source_pesaje_id": pesaje_id,
-            "copies": copies,
-            "source_payload_hash": label.payload_hash,
-            "source_payload": payload,
-            "source_snapshot": snapshot,
-            "source_snapshot_hash": snapshot["snapshot_hash"],
-        })
+        if has_historical:
+            historical_id = _uuid(raw.get("manga_historica_id"), "manga_historica_id")
+            source_key = ("HISTORICAL", historical_id)
+            if source_key in seen:
+                raise ScmServiceError("ITEM_DUPLICATE", "No se puede repetir manga_historica_id.", status_code=422)
+            seen.add(source_key)
+            payload, snapshot, payload_hash = get_historical_print_source(session, historical_id)
+            items.append({
+                "sequence": index,
+                "source_kind": "HISTORICAL",
+                "source_label_id": None,
+                "source_historical_manga_id": historical_id,
+                "manga_id": None,
+                "manga_public_id": historical_id,
+                "manga_codigo": payload["codigo_manga"],
+                "weighing_id": None,
+                "weighing_public_id": None,
+                "source_pesaje_id": None,
+                "copies": copies,
+                "source_payload_hash": payload_hash,
+                "source_payload": payload,
+                "source_snapshot": snapshot,
+                "source_snapshot_hash": snapshot["snapshot_hash"],
+            })
+        else:
+            label_id = _uuid(raw.get("source_label_id"), "source_label_id")
+            pesaje_id = _uuid(raw.get("pesaje_id"), "pesaje_id")
+            source_key = ("NORMAL", label_id)
+            if source_key in seen:
+                raise ScmServiceError("ITEM_DUPLICATE", "No se puede repetir source_label_id.", status_code=422)
+            seen.add(source_key)
+            label, manga, weighing, correction, payload, snapshot = _source(session, label_id, pesaje_id)
+            items.append({
+                "sequence": index,
+                "source_kind": "NORMAL",
+                "source_label_id": label_id,
+                "source_historical_manga_id": None,
+                "manga_id": manga.id,
+                "manga_public_id": str(manga.public_id),
+                "manga_codigo": manga.codigo,
+                "weighing_id": weighing.id,
+                "weighing_public_id": str(weighing.public_id),
+                "source_pesaje_id": pesaje_id,
+                "copies": copies,
+                "source_payload_hash": label.payload_hash,
+                "source_payload": payload,
+                "source_snapshot": snapshot,
+                "source_snapshot_hash": snapshot["snapshot_hash"],
+            })
     total = sum(item["copies"] for item in items)
     if total > 250:
         raise ScmServiceError("COPIES_LIMIT", "La solicitud no puede superar 250 copias.", status_code=422)
+    source_kinds = {item["source_kind"] for item in items}
+    if len(source_kinds) > 1:
+        raise ScmServiceError(
+            "MIXED_SOURCE_TYPES_UNSUPPORTED",
+            "Una solicitud no puede mezclar fuentes normales e historicas.",
+            status_code=422,
+        )
+    renderer_version = HISTORICAL_RENDERER_VERSION if "HISTORICAL" in source_kinds else RENDERER_VERSION
+    if "HISTORICAL" in source_kinds:
+        digest_items = [
+            {
+                "source_kind": item["source_kind"],
+                "source_historical_manga_id": str(item["source_historical_manga_id"]),
+                "copies": item["copies"],
+                "source_payload_hash": item["source_payload_hash"],
+                "source_snapshot_hash": item["source_snapshot_hash"],
+            }
+            for item in items
+        ]
+    else:
+        # Preserve the native POSTPESAJE digest contract byte-for-byte.  This
+        # keeps previews held by existing clients valid across this release.
+        digest_items = [
+            {
+                "source_label_id": str(item["source_label_id"]),
+                "source_pesaje_id": str(item["source_pesaje_id"]),
+                "copies": item["copies"],
+                "source_payload_hash": item["source_payload_hash"],
+                "source_snapshot_hash": item["source_snapshot_hash"],
+            }
+            for item in items
+        ]
     digest_input = {
         "station_id": str(station_id),
-        "renderer_version": RENDERER_VERSION,
-        "items": [
-            {"source_label_id": str(item["source_label_id"]), "source_pesaje_id": str(item["source_pesaje_id"]), "copies": item["copies"], "source_payload_hash": item["source_payload_hash"], "source_snapshot_hash": item["source_snapshot_hash"]}
-            for item in items
-        ],
+        "renderer_version": renderer_version,
+        "items": digest_items,
     }
-    return items, total, _hash(digest_input)
+    return items, total, _hash(digest_input), renderer_version
 
 
 def _job_dict(job):
     state = "PENDING" if job.estado == "QUEUED" else job.estado
+    historical_id = job.item.source_historical_manga_id
+    historical = historical_id is not None
     return {
         "copy_job_id": str(job.job_id),
-        "job_kind": "POSTPESAJE_COPY",
+        "job_kind": HISTORICAL_JOB_KIND if historical else JOB_KIND,
         "job_id": str(job.job_id),
         "request_id": str(job.item.request.request_id),
         "item_id": str(job.item.item_id),
         "station_id": job.station_id,
-        "source_label_id": str(job.item.source_label_id),
-        "source_pesaje_id": str(job.item.source_snapshot_json.get("weighing_id")),
+        "source_label_id": str(job.item.source_label_id) if job.item.source_label_id else None,
+        "source_historical_manga_id": str(historical_id) if historical_id else None,
+        "source_pesaje_id": str(job.item.source_snapshot_json.get("weighing_id")) if not historical else None,
         "station_id": job.station_id,
         "renderer_version": job.renderer_version,
         "copias": job.authorized_copies,
@@ -332,7 +445,7 @@ def _ack_dict(job):
     receipt = deepcopy(job.ack_result_json or {})
     receipt.update({
         "copy_job_id": str(job.job_id),
-        "job_kind": "POSTPESAJE_COPY",
+        "job_kind": HISTORICAL_JOB_KIND if job.item.source_historical_manga_id else JOB_KIND,
         "station_id": job.station_id,
         "attempt_id": str(job.attempt_id) if job.attempt_id else receipt.get("attempt_id"),
         "estado": "PENDING" if job.estado == "QUEUED" else job.estado,
@@ -346,15 +459,18 @@ def preview_reprint(session, *, actor_id, data):
     if not isinstance(data, dict):
         raise ScmServiceError("BODY_REQUIRED", "El cuerpo JSON es obligatorio.", status_code=422)
     station_id = _uuid(data.get("station_id"), "station_id")
-    _station(session, station_id)
-    items, total, digest = _normalized_items(session, data.get("items"), station_id)
+    station = _station(session, station_id)
+    items, total, digest, renderer_version = _normalized_items(session, data.get("items"), station_id)
+    if renderer_version == HISTORICAL_RENDERER_VERSION:
+        _require_historical_station(station)
     return {
         "preview_digest": digest,
-        "renderer_version": RENDERER_VERSION,
+        "renderer_version": renderer_version,
         "total_copias": total,
         "items": [
             {
-                "source_label_id": str(item["source_label_id"]),
+                "source_label_id": str(item["source_label_id"]) if item["source_label_id"] else None,
+                "source_historical_manga_id": str(item["source_historical_manga_id"]) if item["source_historical_manga_id"] else None,
                 "manga_id": item["manga_public_id"],
                 "manga_codigo": item["manga_codigo"],
                 "weighing_id": item["weighing_public_id"],
@@ -367,9 +483,10 @@ def preview_reprint(session, *, actor_id, data):
                 "source_snapshot_hash": item["source_snapshot_hash"],
                 "current_source": {
                     "pesaje_id": item["weighing_public_id"],
-                    "label_id": str(item["source_label_id"]),
-                    "weighing_state": item["source_snapshot"]["weighing_state"],
-                    "correction_id": item["source_snapshot"]["correction_id"],
+                    "label_id": str(item["source_label_id"]) if item["source_label_id"] else None,
+                    "source_historical_manga_id": str(item["source_historical_manga_id"]) if item["source_historical_manga_id"] else None,
+                    "weighing_state": item["source_snapshot"].get("weighing_state"),
+                    "correction_id": item["source_snapshot"].get("correction_id"),
                 },
             }
             for item in items
@@ -384,7 +501,7 @@ def confirm_reprint(session, *, actor_id, data):
         raise ScmServiceError("BODY_REQUIRED", "El cuerpo JSON es obligatorio.", status_code=422)
     operation_id = _uuid(data.get("operation_id"), "operation_id")
     station_id = _uuid(data.get("station_id"), "station_id")
-    _station(session, station_id)
+    station = _station(session, station_id)
     reason = str(data.get("motivo") or "").strip()
     if not reason or len(reason) > 500:
         raise ScmServiceError("MOTIVO_REQUIRED", "motivo es obligatorio y debe tener hasta 500 caracteres.", status_code=422)
@@ -403,13 +520,15 @@ def confirm_reprint(session, *, actor_id, data):
         if existing.request_fingerprint != fingerprint or existing.actor_id != actor.id:
             raise ScmServiceError("IDEMPOTENCY_CONFLICT", "operation_id ya fue usado con otra solicitud.", status_code=409)
         return _request_dict(existing)
-    items, total, digest = _normalized_items(session, raw_items, station_id)
+    items, total, digest, renderer_version = _normalized_items(session, raw_items, station_id)
+    if renderer_version == HISTORICAL_RENDERER_VERSION:
+        _require_historical_station(station)
     if supplied_digest != digest:
         raise ScmServiceError("PREVIEW_DIGEST_MISMATCH", "La previsualizacion ya no coincide con la fuente vigente.", status_code=409, details={"expected_preview_digest": digest})
     request_row = ScmPostpesajeReprintRequest(
         request_id=uuid.uuid4(), operation_id=operation_id, actor_id=actor.id,
         station_id=str(station_id), motivo=reason, preview_digest=digest,
-        renderer_version=RENDERER_VERSION, estado="QUEUED",
+        renderer_version=renderer_version, estado="QUEUED",
         request_fingerprint=fingerprint,
     )
     try:
@@ -418,6 +537,7 @@ def confirm_reprint(session, *, actor_id, data):
         for item in items:
             item_row = ScmPostpesajeReprintItem(
                 request=request_row, sequence=item["sequence"], source_label_id=item["source_label_id"],
+                source_historical_manga_id=item["source_historical_manga_id"],
                 manga_id=item["manga_id"], weighing_id=item["weighing_id"], copies=item["copies"],
                 source_payload_hash=item["source_payload_hash"], source_payload_json=item["source_payload"],
                 source_snapshot_json=item["source_snapshot"],
@@ -426,7 +546,8 @@ def confirm_reprint(session, *, actor_id, data):
             session.add(item_row)
             session.flush()
             session.add(ScmPostpesajeReprintJob(
-                item=item_row, station_id=str(station_id), renderer_version=RENDERER_VERSION,
+                item=item_row, station_id=str(station_id),
+                renderer_version=renderer_version,
                 authorized_copies=item["copies"], source_payload_hash=item["source_payload_hash"],
                 source_payload_json=item["source_payload"], estado="QUEUED",
             ))
@@ -453,7 +574,7 @@ def get_reprint_request(session, *, actor_id, request_id):
     return _request_dict(row)
 
 
-def list_station_reprint_jobs(session, *, station_id, limit=20):
+def list_station_reprint_jobs(session, *, station_id, limit=20, supported_renderer=None):
     _ensure_enabled()
     try:
         limit = int(limit)
@@ -461,33 +582,55 @@ def list_station_reprint_jobs(session, *, station_id, limit=20):
         raise ScmServiceError("INVALID_LIMIT", "limit debe ser numerico.", status_code=422) from exc
     if not 1 <= limit <= 100:
         raise ScmServiceError("INVALID_LIMIT", "limit debe estar entre 1 y 100.", status_code=422)
-    _station(session, station_id)
-    jobs = session.scalars(
+    station = _station(session, station_id)
+    statement = (
         select(ScmPostpesajeReprintJob)
         .where(ScmPostpesajeReprintJob.station_id == str(station_id), ScmPostpesajeReprintJob.estado == "QUEUED")
         .options(selectinload(ScmPostpesajeReprintJob.item).selectinload(ScmPostpesajeReprintItem.request))
         .order_by(ScmPostpesajeReprintJob.job_id)
         .limit(limit)
-    ).all()
+    )
+    if supported_renderer != HISTORICAL_RENDERER_VERSION or not _historical_station_enabled(station):
+        statement = statement.join(ScmPostpesajeReprintJob.item).where(
+            ScmPostpesajeReprintItem.source_historical_manga_id.is_(None)
+        )
+    jobs = session.scalars(statement).all()
     return {"jobs": [_job_dict(job) for job in jobs], "count": len(jobs)}
 
 
-def claim_reprint_job(session, *, station_id, job_id, attempt_id):
+def claim_reprint_job(session, *, station_id, job_id, attempt_id, supported_renderer=None):
     _ensure_enabled()
-    _station(session, station_id)
+    station = _station(session, station_id)
     job = session.scalar(select(ScmPostpesajeReprintJob).where(ScmPostpesajeReprintJob.job_id == job_id).options(selectinload(ScmPostpesajeReprintJob.item).selectinload(ScmPostpesajeReprintItem.request)).with_for_update())
     if job is None:
         raise ScmServiceError("JOB_NOT_FOUND", "El trabajo no existe.", status_code=404)
     if job.station_id != str(station_id):
         raise ScmServiceError("JOB_STATION_MISMATCH", "El trabajo pertenece a otra estacion.", status_code=403)
+    historical_id = job.item.source_historical_manga_id
+    if historical_id is not None and supported_renderer != HISTORICAL_RENDERER_VERSION:
+        raise ScmServiceError(
+            "HISTORICAL_RENDERER_OPT_IN_REQUIRED",
+            "La estacion debe declarar soporte explicito para el renderer historico.",
+            status_code=409,
+            details={"required_renderer": HISTORICAL_RENDERER_VERSION},
+        )
+    if historical_id is not None:
+        _require_historical_station(station)
     if job.estado == "CLAIMED" and job.attempt_id == attempt_id:
         return _job_dict(job)
     if job.estado != "QUEUED":
         raise ScmServiceError("JOB_NOT_CLAIMABLE", "El trabajo ya tiene un estado terminal o incierto.", status_code=409, details={"estado": job.estado})
     try:
-        source = _source(session, job.item.source_label_id, _uuid(job.item.source_snapshot_json.get("weighing_id"), "source_pesaje_id"))
-        if source[5].get("snapshot_hash") != job.item.source_snapshot_hash or source[0].payload_hash != job.item.source_payload_hash:
-            raise ScmServiceError("SOURCE_SNAPSHOT_STALE", "La fuente efectiva cambio desde la confirmacion.", status_code=409)
+        if historical_id is not None:
+            _, source_snapshot, source_hash = get_historical_print_source(
+                session, historical_id
+            )
+            if source_snapshot.get("snapshot_hash") != job.item.source_snapshot_hash or source_hash != job.source_payload_hash:
+                raise ScmServiceError("SOURCE_SNAPSHOT_STALE", "La evidencia documental cambio desde la confirmacion.", status_code=409)
+        else:
+            source = _source(session, job.item.source_label_id, _uuid(job.item.source_snapshot_json.get("weighing_id"), "source_pesaje_id"))
+            if source[5].get("snapshot_hash") != job.item.source_snapshot_hash or source[0].payload_hash != job.source_payload_hash:
+                raise ScmServiceError("SOURCE_SNAPSHOT_STALE", "La fuente efectiva cambio desde la confirmacion.", status_code=409)
     except ScmServiceError as exc:
         job.estado = "BLOCKED_SOURCE"
         session.add(ScmPostpesajeReprintAudit(request_id=job.item.request_id, job_id=job.job_id, event="CLAIM_BLOCKED_SOURCE", station_id=str(station_id), details_json={"code": exc.code, "message": exc.message}))
@@ -533,6 +676,12 @@ def acknowledge_reprint_job(session, *, station_id, job_id, data):
         raise ScmServiceError("JOB_STATION_MISMATCH", "El trabajo pertenece a otra estacion.", status_code=403)
     if job.attempt_id != attempt_id:
         raise ScmServiceError("ATTEMPT_MISMATCH", "attempt_id no coincide con el claim vigente.", status_code=409)
+    if job.item.source_historical_manga_id is not None and evidence.get("renderer_version") != job.renderer_version:
+        raise ScmServiceError(
+            "HISTORICAL_RENDERER_MISMATCH",
+            "El acuse histórico debe identificar el formato autorizado.",
+            status_code=409,
+        )
     if job.estado in FINAL_JOB_STATES:
         existing = job.ack_result_json or {}
         if existing == evidence:

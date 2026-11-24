@@ -161,6 +161,7 @@ def _job(*, state="CLAIMED", ack=None):
         item_id=uuid4(),
         request=request,
         source_label_id=source_label_id,
+        source_historical_manga_id=None,
         source_snapshot_json={"weighing_id": str(pesaje_id)},
         job=None,
     )
@@ -302,7 +303,11 @@ def test_confirm_recovers_unique_race_raised_by_first_flush(app, monkeypatch):
     data = {"operation_id": str(operation_id), "station_id": station_id, "motivo": "race", "preview_digest": "e" * 64, "items": [{"source_label_id": str(label_id), "pesaje_id": str(pesaje_id), "copias": 1}]}
     item = {"sequence": 1, "source_label_id": label_id, "manga_id": manga_id, "weighing_id": weighing_id, "source_pesaje_id": pesaje_id, "copies": 1, "source_payload_hash": "a" * 64, "source_payload": {"document_type": "POSTPESAJE"}, "source_snapshot": {"weighing_id": str(pesaje_id), "snapshot_hash": "b" * 64}, "source_snapshot_hash": "b" * 64, "manga_public_id": str(uuid4()), "manga_codigo": "M-1", "weighing_public_id": str(pesaje_id)}
     monkeypatch.setattr(service, "load_actor", lambda session, actor_id, capability=None: SimpleNamespace(id=5))
-    monkeypatch.setattr(service, "_normalized_items", lambda session, raw, station: ([item], 1, "e" * 64))
+    monkeypatch.setattr(
+        service,
+        "_normalized_items",
+        lambda session, raw, station: ([item], 1, "e" * 64, service.RENDERER_VERSION),
+    )
     fingerprint = _hash({"actor_id": 5, "motivo": "race", "station_id": station_id, "operation_id": str(operation_id), "preview_digest": "e" * 64, "items": data["items"]})
     existing = SimpleNamespace(request_id=uuid4(), operation_id=operation_id, actor_id=5, station_id=station_id, motivo="race", preview_digest="e" * 64, renderer_version="POSTPESAJE_COPY_TSPL_1", estado="QUEUED", created_at=None, items=[], request_fingerprint=fingerprint)
 
