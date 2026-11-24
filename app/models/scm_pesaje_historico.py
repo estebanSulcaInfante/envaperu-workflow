@@ -29,8 +29,25 @@ class ScmPesajeHistoricoDocumental(db.Model):
             name="ck_scm_pesaje_historico_neto",
         ),
         db.CheckConstraint(
-            "estado = 'PENDIENTE_REVISION'",
+            "estado IN ('PENDIENTE_REVISION', 'VALIDADA_DOCUMENTAL')",
             name="ck_scm_pesaje_historico_estado",
+        ),
+        db.CheckConstraint(
+            "disposicion IN ('SOLO_DOCUMENTAL', 'EN_STOCK_VERIFICADO')",
+            name="ck_scm_pesaje_historico_disposicion",
+        ),
+        db.CheckConstraint(
+            "estado <> 'VALIDADA_DOCUMENTAL' OR ("
+            "disposicion = 'SOLO_DOCUMENTAL' AND "
+            "validada_por_id IS NOT NULL AND "
+            "validacion_operation_id IS NOT NULL AND "
+            "validada_at IS NOT NULL"
+            ")",
+            name="ck_scm_pesaje_historico_validation_coherent",
+        ),
+        db.CheckConstraint(
+            "version > 0",
+            name="ck_scm_pesaje_historico_version",
         ),
         db.CheckConstraint(
             "turno IN ('DIA', 'NOCHE')",
@@ -101,6 +118,39 @@ class ScmPesajeHistoricoDocumental(db.Model):
         default="PENDIENTE_REVISION",
         server_default="PENDIENTE_REVISION",
     )
+    # A documentary row is not a physical manga.  The disposition records
+    # the explicit decision that kept it outside (or may later admit it to)
+    # the productive ledger; this first validation flow only permits the
+    # SOLO_DOCUMENTAL branch.
+    disposicion = db.Column(
+        db.String(24),
+        nullable=False,
+        default="SOLO_DOCUMENTAL",
+        server_default="SOLO_DOCUMENTAL",
+    )
+    version = db.Column(
+        db.Integer,
+        nullable=False,
+        default=1,
+        server_default="1",
+    )
+    validada_por_id = db.Column(
+        db.Integer,
+        db.ForeignKey("trabajador.id", ondelete="RESTRICT"),
+        nullable=True,
+    )
+    validacion_operation_id = db.Column(
+        Uuid(as_uuid=True),
+        db.ForeignKey("scm_operacion.operation_id", ondelete="RESTRICT"),
+        nullable=True,
+    )
+    validada_at = db.Column(db.DateTime(timezone=True), nullable=True)
+    motivo_validacion = db.Column(db.String(500), nullable=True)
+    retiro_armado_item_id = db.Column(
+        Uuid(as_uuid=True),
+        db.ForeignKey("scm_retiro_armado_kg_item.id", ondelete="RESTRICT"),
+        nullable=True,
+    )
     created_at = db.Column(
         db.DateTime(timezone=True),
         nullable=False,
@@ -108,12 +158,20 @@ class ScmPesajeHistoricoDocumental(db.Model):
         server_default=db.func.now(),
     )
 
-    operacion = db.relationship("ScmOperacion")
-    actor = db.relationship("Trabajador")
+    operacion = db.relationship(
+        "ScmOperacion", foreign_keys=[operation_id]
+    )
+    actor = db.relationship("Trabajador", foreign_keys=[actor_id])
+    validada_por = db.relationship(
+        "Trabajador", foreign_keys=[validada_por_id]
+    )
     trabajo = db.relationship("ScmTrabajoOt")
     ot = db.relationship("RegistroDiarioProduccion")
     salida = db.relationship("ScmOrdenOperacionSalida")
     articulo = db.relationship("ScmArticulo")
+    validacion_operacion = db.relationship(
+        "ScmOperacion", foreign_keys=[validacion_operation_id]
+    )
 
     def to_dict(self):
         def decimal(value):
@@ -136,6 +194,21 @@ class ScmPesajeHistoricoDocumental(db.Model):
             "linea_fuente": self.linea_fuente,
             "motivo": self.motivo,
             "estado": self.estado,
+            "disposicion": self.disposicion,
+            "version": self.version,
+            "validada_por_id": self.validada_por_id,
+            "validacion_operation_id": (
+                str(self.validacion_operation_id)
+                if self.validacion_operation_id else None
+            ),
+            "validada_at": (
+                self.validada_at.isoformat() if self.validada_at else None
+            ),
+            "motivo_validacion": self.motivo_validacion,
+            "retiro_armado_item_id": (
+                str(self.retiro_armado_item_id)
+                if self.retiro_armado_item_id else None
+            ),
             "created_at": self.created_at.isoformat() if self.created_at else None,
             "sin_pesaje_final_ni_inventario": True,
         }
