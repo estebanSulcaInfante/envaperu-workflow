@@ -36,21 +36,6 @@ def _decimal(value):
     return format(Decimal(value), "f") if value is not None else None
 
 
-def _maquinista(manga):
-    workers = {
-        assignment.trabajador_id: assignment.trabajador
-        for assignment in manga.trabajo.asignaciones_personal
-        if assignment.estado != "CANCELADA"
-    }
-    if not workers:
-        worker = manga.ot.maquinista_previsto
-    elif len(workers) == 1:
-        worker = next(iter(workers.values()))
-    else:
-        return None
-    return worker.nombre_completo if worker else None
-
-
 def get_historical_print_source(session, historical_manga_id):
     """Return ``(payload, snapshot, payload_hash)`` for a valid history row."""
     try:
@@ -121,7 +106,7 @@ def get_historical_print_source(session, historical_manga_id):
         "fecha_ot": manga.fecha_operativa.isoformat(),
         "ot_cierre": manga.ot_codigo,
         "of_ot": f"{manga.of_codigo} - {manga.ot_codigo}",
-        "maquinista": _maquinista(manga),
+        "maquinista": None,
         "turno": document.turno,
         "peso_neto_real_kg": _decimal(document.peso_neto_kg),
         "cantidad_confirmada_un": None,
