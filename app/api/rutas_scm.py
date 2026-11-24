@@ -160,6 +160,7 @@ from app.services.scm_historical_weighing_service import (
 from app.services.scm_historical_kg_promotion_service import (
     validate_historical_documentary_weighing,
 )
+from app.services.scm_historical_manga_service import register_historical_mangas
 from app.services.scm_report_reassignment_service import (
     apply_report_reassignment,
     get_report_reassignment,
@@ -2196,6 +2197,16 @@ def mangas_correccion_reporte_retiro_detalle(manga_id):
 @scm_bp.post("/pesajes-historicos-documentales/validaciones")
 def pesajes_historicos_documentales_validar():
     return jsonify(validate_historical_documentary_weighing(
+        db.session,
+        actor_id=_actor_id(),
+        operation_id=_idempotency_key(),
+        data=_json_body(),
+    )), 201
+
+
+@scm_bp.post("/mangas-historicas/regularizaciones-armado")
+def mangas_historicas_regularizar_armado():
+    return jsonify(register_historical_mangas(
         db.session,
         actor_id=_actor_id(),
         operation_id=_idempotency_key(),

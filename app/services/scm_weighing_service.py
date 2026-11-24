@@ -802,6 +802,34 @@ def resolve_manga_label(session, *, label_id):
     return _resolve_payload(label)
 
 
+def _historical_manga_web_ficha(session, code):
+    from app.services.scm_historical_manga_service import get_historical_manga_by_code
+
+    row = get_historical_manga_by_code(session, code)
+    if row is None:
+        return None
+    status = row["estado_logistico"]
+    return {
+        "entrada": {"tipo": "MANGA_CODE", "label_id": None, "codigo": row["codigo"]},
+        "manga": {
+            "id": row["id"], "codigo": row["codigo"], "tipo": "HISTORICA", "estado": status,
+            "version": 1, "articulo_codigo": row["articulo_codigo"], "articulo_nombre": row["articulo_nombre"],
+            "pieza_color_sku": None, "color": None, "tipo_manga": None, "cantidad_asignada_un": None,
+        },
+        "etiqueta": {"id": None, "estado": None, "sustituida": False},
+        "pesaje": {
+            "estado": "VALIDADA_DOCUMENTAL", "final_vigente": False, "final_documental_vigente": True,
+            "origen": "PESAJE_HISTORICO_DOCUMENTAL",
+            "peso_neto_kg": row["peso_neto_kg"], "ultimo_control_neto_kg": None,
+        },
+        "inventario_kg": {"estado_logistico": None, "unidad_estado_logistico": None,
+                          "estado_calidad": None, "unidad_id": None},
+        "estado_produccion": {"cerrada": True, "estado_manga": status, "dominio": "SCM_MANGA_HISTORICA"},
+        "acciones": {},
+        "regularizacion_historica": {**row, "estado_entrega": "ENTREGA_ARMADO_DOCUMENTADA"},
+    }
+
+
 def resolve_manga_web_ficha(session, *, actor_id, entrada):
     """Resolve a manga web ficha without creating an operational intention.
 
@@ -873,6 +901,9 @@ def resolve_manga_web_ficha(session, *, actor_id, entrada):
                 select(ScmManga).where(ScmManga.codigo == raw.upper())
             )
             if manga is None:
+                historical = _historical_manga_web_ficha(session, raw)
+                if historical is not None:
+                    return historical
                 raise ScmServiceError(
                     "MANGA_NOT_FOUND",
                     "No existe una manga con ese código.",

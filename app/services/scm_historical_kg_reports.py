@@ -9,6 +9,7 @@ from sqlalchemy.orm import selectinload
 
 from app.models.scm_articulos import ScmArticuloPiezaColor, ScmArticulo
 from app.models.producto import PiezaColor
+from app.models.scm_manga_historica import ScmMangaHistorica
 from app.models.scm_pesaje_historico import ScmPesajeHistoricoDocumental
 
 
@@ -29,9 +30,13 @@ def documentary_weights_by_work(session, work_ids):
             .selectinload(PiezaColor.pieza_rel)
         )
         .order_by(record.id)
-    )
+    ).all()
+    codes = dict(session.execute(select(
+        ScmMangaHistorica.pesaje_historico_id, ScmMangaHistorica.codigo,
+    ).where(ScmMangaHistorica.pesaje_historico_id.in_([row.id for row in rows]))).all()) if rows else {}
     result = defaultdict(list)
     for row in rows:
+        row._report_historical_manga_code = codes.get(row.id)
         result[row.trabajo_ot_id].append(row)
     return dict(result)
 
@@ -82,4 +87,5 @@ def documentary_history_rows(runs, filters, *, matches, dimensions, mold, articl
                     "P_TEORICO_KG": None,
                     "_known": True,
                     "_documentary_id": str(row.public_id),
+                    "_historical_manga_code": getattr(row, "_report_historical_manga_code", None),
                 }

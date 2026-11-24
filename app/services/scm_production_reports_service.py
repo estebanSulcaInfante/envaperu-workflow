@@ -2143,6 +2143,9 @@ def _group_history_rows(rows, normalized):
                 + _d(row["SUBTOTAL_DOCUMENTAL_KG"])
             )
             item["REGISTROS_DOCUMENTALES"] = item.get("REGISTROS_DOCUMENTALES", 0) + 1
+            code = row.get("_historical_manga_code")
+            if code:
+                item.setdefault("MANGAS_HISTORICAS", []).append(code)
         if row.get("P_TEORICO_KG") is not None:
             item["_has_theoretical_evidence"] = True
         if row.get("SUBTOTAL_TEORICO_KG") is not None:
@@ -2382,6 +2385,9 @@ def list_production_history(session, *, actor_id, filters=None):
             (_d(row["SUBTOTAL_DOCUMENTAL_KG"]) for row in docs), Decimal(0)
         ))
         payload["registros_documentales"] = len(docs)
+        historical_codes = {row["_historical_manga_code"] for row in docs if row.get("_historical_manga_code")}
+        if historical_codes:
+            payload["mangas_historicas"] = sorted(historical_codes)
     include_hierarchy = str((filters or {}).get("incluir_jerarquia", "")).strip().lower() in {"1", "true", "yes", "si"}
     if include_hierarchy:
         hierarchy, summary = _history_hierarchy(rows, normalized["groups"], normalized["measures"])

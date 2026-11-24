@@ -275,7 +275,7 @@ _SERIALIZATION_CONTEXT_UNSET = object()
 
 def _manga_code(op_number, ot_code, sequence):
     op_part = re.sub(r"[^A-Z0-9]", "", str(op_number).upper())
-    ot_digits = re.sub(r"\D", "", str(ot_code))[-3:].zfill(3)
+    ot_digits = re.sub(r"\D", "", str(ot_code)).lstrip("0").zfill(3)
     return f"{op_part}-OT{ot_digits}-M{sequence:03d}"
 
 
@@ -1787,6 +1787,15 @@ def _create_mangas(
             "INVALID_WORKER",
             "La manga requiere un responsable previsto.",
             status_code=422,
+        )
+    if remaining > 0:
+        # Historical identities and ordinary mangas share the OT numbering.
+        # Read the current counter only after locking the row, even if the
+        # caller already loaded this OT through a color work.
+        ot.secuencia_siguiente_manga = session.scalar(
+            select(RegistroDiarioProduccion.secuencia_siguiente_manga)
+            .where(RegistroDiarioProduccion.id == ot.id)
+            .with_for_update(of=RegistroDiarioProduccion)
         )
     while remaining > 0:
         amount = min(remaining, capacity)
