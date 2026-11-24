@@ -102,7 +102,8 @@ def test_historical_preview_confirm_claim_requires_opt_in_and_has_documentary_pa
         assert payload["fecha_ot"] == historical["fecha_operativa"]
         assert payload["ot_cierre"] == historical["ot_codigo"]
         assert payload["cantidad_confirmada_un"] is None
-        assert payload["aporte_desde_control_anterior_kg"] == historical["peso_neto_kg"]
+        assert "aporte_desde_control_anterior_kg" not in payload
+        assert "fuente_cantidad" not in payload
         assert payload["peso_neto_real_kg"] == historical["peso_neto_kg"]
         assert payload["fecha_local_pesaje"] == historical["fecha_local_pesaje"]
         assert payload["fecha_operativa"] == historical["fecha_operativa"]

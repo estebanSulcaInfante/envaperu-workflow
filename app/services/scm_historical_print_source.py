@@ -106,7 +106,6 @@ def get_historical_print_source(session, historical_manga_id):
         )
 
     source_id = str(manga.id)
-    net = _decimal(document.peso_neto_kg)
     payload = {
         "document_type": "POSTPESAJE",
         "template": {"version": "POSTPESAJE_TSPL_5", "qr_required": False},
@@ -124,12 +123,8 @@ def get_historical_print_source(session, historical_manga_id):
         "of_ot": f"{manga.of_codigo} - {manga.ot_codigo}",
         "maquinista": _maquinista(manga),
         "turno": document.turno,
-        "peso_neto_real_kg": net,
-        "aporte_desde_control_anterior_kg": net,
+        "peso_neto_real_kg": _decimal(document.peso_neto_kg),
         "cantidad_confirmada_un": None,
-        # El renderer normal usa esta variante para una emisión de KG. El
-        # valor de unidades se conserva vacío en la evidencia.
-        "fuente_cantidad": "RESPONSABLE_ARMADO",
         "peso_bruto_kg": _decimal(document.peso_bruto_kg),
         "tara_kg": _decimal(document.tara_kg),
         "of_codigo": manga.of_codigo,
