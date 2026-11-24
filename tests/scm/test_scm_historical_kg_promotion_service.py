@@ -13,6 +13,7 @@ from app.models.scm_inventory_kg import (
 from app.models.scm_ot import ScmPesajeManga
 from app.models.scm_production_orders import ScmOrdenOperacionSalida
 from app.models.scm_pesaje_historico import ScmPesajeHistoricoDocumental
+from app.services import scm_historical_kg_promotion_service as promotion
 from app.services.scm_historical_kg_promotion_service import (
     validate_historical_documentary_weighing,
     get_historical_documentary_weighing,
@@ -110,6 +111,7 @@ def test_valida_solo_documental_sin_stock_ni_etiqueta(app):
             "etiqueta_creada": False,
             "avance_productivo_modificado": False,
         }
+        assert response["avance_documental_incorporado"] is True
         assert (
             ScmPesajeManga.query.count(),
             ScmExistenciaMangaKg.query.count(),
@@ -178,3 +180,38 @@ def test_rechaza_version_obsoleta_sin_mutar(app):
             )
         assert error.value.code == "HISTORICAL_VERSION_CONFLICT"
         assert ScmPesajeHistoricoDocumental.query.one().estado == "PENDIENTE_REVISION"
+
+
+def test_verifica_duplicado_dentro_del_bloqueo_de_pesaje(app, monkeypatch):
+    with app.app_context():
+        actor, row = _prepare(app)
+        calls = []
+
+        def lock(session):
+            calls.append("lock")
+
+        def conflicting_final(session, document):
+            assert document.id == row.id
+            assert calls == ["lock"]
+            raise ScmServiceError("HISTORICAL_WEIGHT_ALREADY_IN_PRODUCTION", "Duplicado", status_code=409)
+
+        monkeypatch.setattr(promotion, "acquire_kg_productive_write_lock", lock)
+        monkeypatch.setattr(promotion, "_assert_not_duplicate_final", conflicting_final)
+        with pytest.raises(ScmServiceError) as error:
+            validate_historical_documentary_weighing(
+                db.session, actor_id=actor.id, operation_id=uuid4(), data=_command(row),
+            )
+        assert error.value.code == "HISTORICAL_WEIGHT_ALREADY_IN_PRODUCTION"
+        assert row.estado == "PENDIENTE_REVISION"
+
+
+def test_rechaza_retiro_en_validacion_documental(app):
+    with app.app_context():
+        actor, row = _prepare(app)
+        with pytest.raises(ScmServiceError) as error:
+            validate_historical_documentary_weighing(
+                db.session, actor_id=actor.id, operation_id=uuid4(),
+                data=_command(row, retiro_armado_item_id=str(uuid4())),
+            )
+        assert error.value.code == "DOCUMENTARY_RETIREMENT_LINK_NOT_IMPLEMENTED"
+        assert row.estado == "PENDIENTE_REVISION"

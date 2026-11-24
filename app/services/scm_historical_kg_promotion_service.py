@@ -25,6 +25,7 @@ from app.services.scm_ot_service import (
 )
 from app.services.scm_service_support import (
     ScmServiceError,
+    acquire_kg_productive_write_lock,
     expected_version,
     load_actor,
     reject_unknown_fields,
@@ -217,6 +218,10 @@ def validate_historical_documentary_weighing(
     if replay is not None:
         return replay
 
+    # Final physical weighing and documentary validation share the same
+    # transaction-scoped KG lock.  Acquire it before reading the candidate
+    # final so the duplicate check is serialized with production writes.
+    acquire_kg_productive_write_lock(session)
     row = _load_documentary_row(session, public_id)
     if row.estado != "PENDIENTE_REVISION":
         raise ScmServiceError(
