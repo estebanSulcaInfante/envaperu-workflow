@@ -22,16 +22,28 @@ def provision(session, token):
     actor = session.scalar(select(Trabajador).where(Trabajador.codigo == "ESTACION-2"))
     station = session.scalar(select(EstacionPesaje).where(EstacionPesaje.codigo == "MESA-ESTACION-2"))
     role = session.scalar(select(RolOperativo).where(RolOperativo.codigo == "MESA_PIEZAS"))
+    names = {
+        "INVENTARIO_VER", "INVENTARIO_AJUSTAR",
+        "ABASTECIMIENTO_VER", "RETORNO_RECIBIR",
+    }
     if any((actor, station, role)):
         if (actor and station and role and actor.activo and station.estado_admin == "ACTIVA"
                 and secrets.compare_digest(station.token_hash, digest) and role in actor.roles):
+            caps = session.scalars(select(ScmCapacidad).where(
+                ScmCapacidad.activo.is_(True), ScmCapacidad.codigo.in_(names),
+            )).all()
+            if {item.codigo for item in caps} != names:
+                raise RuntimeError("Faltan permisos de inventario o retorno.")
+            missing = [item for item in caps if item not in role.capacidades]
+            if missing:
+                role.capacidades.extend(missing)
+                session.commit()
             return
         raise RuntimeError("Hay una asignación anterior. Revísela antes de cambiar la cuenta.")
     location = session.scalar(select(ScmUbicacionInventario).where(
         ScmUbicacionInventario.codigo == "PRODUCCION_KG", ScmUbicacionInventario.activo.is_(True)))
     if not location or not location.almacen_id:
         raise RuntimeError("El saldo de piezas carece de almacén responsable.")
-    names = {"INVENTARIO_VER", "INVENTARIO_AJUSTAR", "ABASTECIMIENTO_VER", "RETORNO_RECIBIR"}
     caps = session.scalars(select(ScmCapacidad).where(ScmCapacidad.activo.is_(True),
                                                        ScmCapacidad.codigo.in_(names))).all()
     if {x.codigo for x in caps} != names:

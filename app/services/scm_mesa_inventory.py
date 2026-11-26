@@ -371,10 +371,25 @@ def _require_movement_gate():
     closed. A missing confirmation is a real stock mutation, so reject it
     before creating an idempotency record or changing any state.
     """
+    if os.environ.get("SCM_MESA_INVENTARIO_HABILITADO") != "1":
+        raise ScmServiceError(
+            "MOVEMENTS_DISABLED",
+            "Los movimientos de Inventario de Mesa están cerrados; no se puede confirmar el ajuste todavía.",
+            status_code=409,
+            details={"habilitado": False},
+        )
+
+
+def _require_legacy_missing_gate():
+    """Keep the individual C66 token debit behind its historical gate.
+
+    The inventory pilot flag is for the Mesa observation/reweigh/revision
+    flow. It must not silently activate the older direct ``/faltantes`` debit.
+    """
     if os.environ.get("SCM_MESA_MOVIMIENTOS_HABILITADOS") != "1":
         raise ScmServiceError(
             "MOVEMENTS_DISABLED",
-            "Los ajustes de inventario están cerrados; no se puede confirmar el faltante todavía.",
+            "Los ajustes directos de C66 están cerrados; usa la aprobación de sesión.",
             status_code=409,
             details={"habilitado": False},
         )
@@ -1275,7 +1290,7 @@ def _project_kardex_reweigh_delta(session, *, actor_id, operation_id, repesaje, 
     return movement, existence
 
 
-def _reweigh(session, actor_id, data, operation_id):
+def _reweigh(session, actor_id, data, operation_id, *, station_id=STATION_ID):
     actor = _count_actor(session, actor_id)
     session_obj = _reweigh_session(session, actor.id, data.get("sesion_id"), lock=True)
     raw_code = _text(data.get("codigo"), "codigo", max_length=512)
@@ -1291,7 +1306,11 @@ def _reweigh(session, actor_id, data, operation_id):
     capture_code = capture.get("codigo")
     if capture_code and capture_code not in {raw_code, code}:
         raise ScmServiceError("CAPTURE_IDENTITY_CONFLICT", "La lectura capturada pertenece a otra identidad.", status_code=409)
-    if capture.get("base") not in {"NT", "GS"}:
+    capture_station = _text(capture.get("station_id") or station_id, "captura.station_id", max_length=80)
+    if capture_station != station_id:
+        raise ScmServiceError("CAPTURE_STATION_CONFLICT", "La lectura capturada pertenece a otra estación.", status_code=409)
+    allowed_bases = {"NT", "GS"} | ({"KG"} if station_id == "ESTACION-1" else set())
+    if capture.get("base") not in allowed_bases:
         raise ScmServiceError("CAPTURE_INVALID", "La base de la lectura física no es válida.", status_code=422)
     bruto = _decimal(data.get("bruto"), "bruto", positive=True)
     tara = _decimal(data.get("tara"), "tara", non_negative=True)
@@ -1302,7 +1321,7 @@ def _reweigh(session, actor_id, data, operation_id):
         raise ScmServiceError("CAPTURE_WEIGHT_CONFLICT", "El bruto no coincide con la lectura capturada.", status_code=409)
     operation_payload = {
         "sesion_id": str(session_obj.id), "codigo": code, "zona": requested_zone,
-        "bruto": str(bruto), "tara": str(tara), "clave": key,
+        "bruto": str(bruto), "tara": str(tara), "clave": key, "station_id": station_id,
         "captura": capture,
     }
     op_id, replay, status = _operation(session, operation_id, "POST /inventario/repesajes", actor.id, operation_payload)
@@ -1345,7 +1364,7 @@ def _reweigh(session, actor_id, data, operation_id):
         raise ScmServiceError("CAPTURE_INVALID", "captured_at no es una fecha válida.", status_code=422) from error
     reading_id = _text(capture.get("reading_id") or capture.get("token"), "reading_id", max_length=120)
     reused_capture = session.scalar(select(ScmMesaInventarioRepesaje).where(
-        ScmMesaInventarioRepesaje.station_id == _text(capture.get("station_id") or STATION_ID, "station_id", max_length=80),
+        ScmMesaInventarioRepesaje.station_id == capture_station,
         ScmMesaInventarioRepesaje.lectura_id == reading_id,
     ))
     if reused_capture is not None:
@@ -1373,7 +1392,7 @@ def _reweigh(session, actor_id, data, operation_id):
         zona_hallazgo=requested_zone, bruto_kg=bruto, tara_kg=tara, neto_kg=net,
         neto_anterior_kg=Decimal(current_net).quantize(QUANTUM),
         lectura_id=reading_id,
-        station_id=_text(capture.get("station_id") or STATION_ID, "station_id", max_length=80),
+        station_id=capture_station,
         captura_base=capture["base"], captura_kg=captured_kg, captura_at=captured_at,
         label_id=label_id, qr_value=qr_value,
         turno=turno,
@@ -2116,7 +2135,7 @@ def vista_revision_sesion(session, actor_id, session_id):
     return {
         "sesion": summary, "mangas": rows, "version_revision": fingerprint,
         "puede_aprobar": reason is None and proposal.estado == "SOLICITADA",
-        "motivo_bloqueo": reason, "movimientos_habilitados": os.environ.get("SCM_MESA_MOVIMIENTOS_HABILITADOS") == "1",
+        "motivo_bloqueo": reason, "movimientos_habilitados": os.environ.get("SCM_MESA_INVENTARIO_HABILITADO") == "1",
         "movimientos": movements, "comprobante": proposal.comprobante,
         "kg_descontados": _fmt(-sum((Decimal(row["delta_kg"]) for row in movements), Decimal(0))),
     }
@@ -2291,7 +2310,7 @@ def vista_state(session, actor_id):
 
 def vista_state_pendientes(session, actor_id):
     """Return only the pending projection for the station alert badge."""
-    _count_actor(session, actor_id)
+    _actor(session, actor_id, "INVENTARIO_VER")
     return {"pendientes": _pending_projection(session)}
 
 
@@ -2304,7 +2323,7 @@ def vista_state_revision(session, actor_id):
     evidence without silently changing Kardex.
     """
     actor = _actor(session, actor_id, "INVENTARIO_VER")
-    movements_enabled = os.environ.get("SCM_MESA_MOVIMIENTOS_HABILITADOS") == "1"
+    movements_enabled = os.environ.get("SCM_MESA_INVENTARIO_HABILITADO") == "1"
     can_adjust = actor.tiene_capacidad("INVENTARIO_AJUSTAR")
     active_reviews = {
         item.codigo: {
@@ -2867,7 +2886,7 @@ def _old_unit(session, actor_id, data, operation_id):
     return _complete(session, op_id, response, 201)
 
 
-def _weigh(session, actor_id, data, operation_id):
+def _weigh(session, actor_id, data, operation_id, *, station_id=STATION_ID):
     actor = _actor(session, actor_id)
     code = _text(data.get("codigo"), "codigo")
     key = _text(data.get("clave"), "clave")
@@ -2876,7 +2895,11 @@ def _weigh(session, actor_id, data, operation_id):
         raise ScmServiceError("CAPTURE_REQUIRED", "El pesaje requiere una lectura capturada por la estación.", status_code=409)
     if capture.get("codigo") != code:
         raise ScmServiceError("CAPTURE_IDENTITY_CONFLICT", "La lectura capturada pertenece a otra identidad.", status_code=409)
-    if capture.get("base") not in {"NT", "GS"}:
+    capture_station = _text(capture.get("station_id") or station_id, "captura.station_id", max_length=80)
+    if capture_station != station_id:
+        raise ScmServiceError("CAPTURE_STATION_CONFLICT", "La lectura capturada pertenece a otra estación.", status_code=409)
+    allowed_bases = {"NT", "GS"} | ({"KG"} if station_id == "ESTACION-1" else set())
+    if capture.get("base") not in allowed_bases:
         raise ScmServiceError("CAPTURE_INVALID", "La base de la lectura física no es válida.", status_code=422)
     bruto = _decimal(data.get("bruto"), "bruto", positive=True)
     tara = _decimal(data.get("tara"), "tara", non_negative=True)
@@ -2886,7 +2909,10 @@ def _weigh(session, actor_id, data, operation_id):
     if captured_kg != bruto:
         raise ScmServiceError("CAPTURE_WEIGHT_CONFLICT", "El bruto no coincide con la lectura capturada.", status_code=409)
     manga = _manga_by_code(session, code, lock=True)
-    op_id, replay, status = _operation(session, operation_id, "POST /inventario/pesajes", actor.id, {"codigo": code, "bruto": str(bruto), "tara": str(tara), "clave": key})
+    op_id, replay, status = _operation(
+        session, operation_id, "POST /inventario/pesajes", actor.id,
+        {"codigo": code, "bruto": str(bruto), "tara": str(tara), "clave": key, "station_id": station_id},
+    )
     if replay is not None:
         return replay, status
     if manga.estado not in {"PENDIENTE_PESAJE", "BAJA_COMPROBADA"}:
@@ -2901,7 +2927,7 @@ def _weigh(session, actor_id, data, operation_id):
     session.add(ScmMesaInventarioPesaje(
         manga_id=manga.id, bruto_kg=bruto, tara_kg=tara, neto_kg=net,
         lectura_id=_text(capture.get("reading_id") or uuid.uuid4().hex, "reading_id", max_length=120),
-        station_id=STATION_ID, captura_base=capture["base"], captura_kg=captured_kg,
+        station_id=capture_station, captura_base=capture["base"], captura_kg=captured_kg,
         captura_at=captured_at, clave=key, actor_id=actor.id,
     ))
     return _complete(session, op_id, {"codigo": code, "neto": _fmt(net), "estado": manga.estado}, 201)
@@ -2970,7 +2996,7 @@ def _missing(session, actor_id, data, operation_id):
     # current unit state.  This is essential after a successful debit.
     if replay is not None:
         return replay, status
-    _require_movement_gate()
+    _require_legacy_missing_gate()
     manga = _manga_by_code(session, code, lock=True, require_inventory=True)
     missing_mark = _latest_no_habida(session, code, lock=True)
     if missing_mark is None:
@@ -3053,7 +3079,7 @@ def _confirm(session, actor_id, data, operation_id):
     return _complete(session, op_id, {"codigo": code, "movimiento_id": str(movement.id), "kardex_movimiento_id": str(canonical.id), "vinculo_baja": str(link) if link else None}, 201)
 
 
-def dispatch(session, actor_id, method, path, data=None, operation_id=None):
+def dispatch(session, actor_id, method, path, data=None, operation_id=None, *, station_id=STATION_ID):
     """Dispatch a relative ``/inventario`` command using the server actor."""
     data = data if isinstance(data, dict) else {}
     method = str(method or "GET").upper()
@@ -3088,9 +3114,9 @@ def dispatch(session, actor_id, method, path, data=None, operation_id=None):
         if method == "POST" and parts == ["antiguas"]:
             return _old_unit(session, actor_id, data, operation_id or uuid.uuid4())
         if method == "POST" and parts == ["pesajes"]:
-            return _weigh(session, actor_id, data, operation_id or uuid.uuid4())
+            return _weigh(session, actor_id, data, operation_id or uuid.uuid4(), station_id=station_id)
         if method == "POST" and parts == ["repesajes"]:
-            return _reweigh(session, actor_id, data, operation_id or uuid.uuid4())
+            return _reweigh(session, actor_id, data, operation_id or uuid.uuid4(), station_id=station_id)
         if method == "POST" and parts == ["revision"]:
             return _review(session, actor_id, data, operation_id or uuid.uuid4())
         if method == "GET" and len(parts) == 2 and parts[0] == "revision" and parts[1] == "sesiones":

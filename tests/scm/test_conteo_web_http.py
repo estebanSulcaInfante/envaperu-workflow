@@ -104,7 +104,9 @@ def test_station_cannot_approve_revision_even_when_account_has_adjust_capability
     )
     actor = SimpleNamespace(id=73, codigo="ESTACION-2", activo=True)
     path = "app.api.rutas_mesa_central"
-    with patch(path + ".db.session.scalar", side_effect=[station, actor]):
+    station.codigo = "MESA-ESTACION-2"
+    with patch(path + ".db.session.scalars", return_value=SimpleNamespace(all=lambda: [station])), \
+            patch(path + ".db.session.scalar", return_value=actor):
         response = app.test_client().post(
             "/api/integration/v1/mesa/inventario/revision/sesiones/00000000-0000-0000-0000-000000000001/aprobar",
             headers={"Authorization": f"Bearer {station_token}", "Idempotency-Key": str(uuid4())},

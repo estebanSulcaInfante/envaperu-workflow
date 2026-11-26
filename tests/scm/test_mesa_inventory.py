@@ -285,6 +285,7 @@ def test_faltante_and_reappearance_project_one_negative_and_one_new_positive(app
             })
         assert error.value.code == "MOVEMENTS_DISABLED"
         assert db.session.query(ScmMesaInventarioMovimiento).filter_by(tipo="AJUSTE_FALTANTE").count() == 0
+        monkeypatch.setenv("SCM_MESA_INVENTARIO_HABILITADO", "1")
         monkeypatch.setenv("SCM_MESA_MOVIMIENTOS_HABILITADOS", "1")
         missing_operation = uuid.uuid4()
         missing_body = {"codigo": code, "token": review["token"], "motivo": "No localizado", "clave": "missing-2"}

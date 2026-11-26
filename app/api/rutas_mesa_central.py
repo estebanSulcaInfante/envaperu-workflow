@@ -1,4 +1,4 @@
-"""Interfaz de Estación 2. La credencial de dispositivo determina su cuenta SCM."""
+"""Interfaz central autenticada para las estaciones de Mesa."""
 import hashlib
 import hmac
 import os
@@ -16,22 +16,70 @@ from app.services.scm_service_support import ScmServiceError
 mesa_bp = Blueprint("mesa_central", __name__)
 
 
+_STATION_PROFILES = {
+    "MESA-ESTACION-1": {
+        "actor_code": "ESTACION-1-INV",
+        "station_identity": "ESTACION-1",
+        "inventory_only": True,
+    },
+    "MESA-ESTACION-2": {
+        "actor_code": "ESTACION-2",
+        "station_identity": "ESTACION-2",
+        "inventory_only": False,
+    },
+}
+_INVENTORY_FLAG = "SCM_MESA_INVENTARIO_HABILITADO"
+
+
+def _invalid_credential():
+    return jsonify(error="Credencial de estación de Mesa inválida."), 401
+
+
+def _e1_inventory_route_allowed(path, method):
+    """Keep E1 on the narrow inventory surface; E2 keeps its old surface."""
+    if path == "/inventario/estado":
+        return method == "GET"
+    if method == "GET" and path.startswith("/inventario/etiqueta/"):
+        return True
+    if path == "/inventario/sesiones-repesaje":
+        return method == "GET"
+    if path == "/inventario/repesaje-candidato":
+        return method == "POST"
+    if method == "POST" and path == "/inventario/repesajes":
+        return True
+    if method == "GET" and path.startswith("/inventario/repesajes/") and path.endswith("/etiqueta"):
+        return True
+    return method == "POST" and path in {
+        "/inventario/antiguas",
+        "/inventario/pesajes",
+        "/inventario/confirmaciones",
+    }
+
+
 @mesa_bp.before_request
 def authenticate_device():
     scheme, _, token = request.headers.get("Authorization", "").partition(" ")
     if scheme.lower() != "bearer" or not token:
-        return jsonify(error="Credencial de Estación 2 inválida."), 401
-    station = db.session.scalar(select(EstacionPesaje).where(EstacionPesaje.codigo == "MESA-ESTACION-2"))
-    if station is None or not hmac.compare_digest(station.token_hash, hashlib.sha256(token.encode()).hexdigest()):
-        return jsonify(error="Credencial de Estación 2 inválida."), 401
+        return _invalid_credential()
+    stations = db.session.scalars(select(EstacionPesaje).where(
+        EstacionPesaje.codigo.in_(_STATION_PROFILES),
+    )).all()
+    digest = hashlib.sha256(token.encode()).hexdigest()
+    station = next((item for item in stations if hmac.compare_digest(item.token_hash, digest)), None)
+    if station is None:
+        return _invalid_credential()
     if station.estado_admin != "ACTIVA":
-        return jsonify(error="Estación 2 deshabilitada."), 403
-    actor = db.session.scalar(select(Trabajador).where(Trabajador.codigo == "ESTACION-2",
+        return jsonify(error="Estación de Mesa deshabilitada."), 403
+    profile = _STATION_PROFILES[station.codigo]
+    actor = db.session.scalar(select(Trabajador).where(Trabajador.codigo == profile["actor_code"],
                                                         Trabajador.activo.is_(True)))
     if actor is None:
-        return jsonify(error="Cuenta de Estación 2 deshabilitada."), 403
+        return jsonify(error="Cuenta de Estación de Mesa deshabilitada."), 403
     g.mesa_actor_id = actor.id
     g.mesa_station_id = station.station_id
+    g.mesa_station_code = station.codigo
+    g.mesa_station_identity = profile["station_identity"]
+    g.mesa_inventory_only = profile["inventory_only"]
 
 
 @mesa_bp.errorhandler(ScmServiceError)
@@ -46,6 +94,8 @@ def mesa_operation(operation):
     from app.services import scm_mesa_returns as returns
 
     path = "/" + operation
+    if getattr(g, "mesa_inventory_only", False) and not _e1_inventory_route_allowed(path, request.method):
+        return jsonify(error="La cuenta de esta estación solo puede operar Inventario de Mesa."), 403
     if request.method == "GET":
         if path == "/state":
             return jsonify(returns.vista_state(db.session, g.mesa_actor_id))
@@ -85,7 +135,11 @@ def mesa_operation(operation):
             "La cuenta de Estación 2 no puede aprobar revisiones de conteo.",
             status_code=403,
         )
-    if os.environ.get("SCM_MESA_MOVIMIENTOS_HABILITADOS") != "1":
+    if path.startswith("/inventario/") and os.environ.get(_INVENTORY_FLAG) != "1":
+        return jsonify(error="El Inventario de Mesa está en puesta en marcha. Los registros se habilitarán tras validar la captura y la impresora."), 409
+    if path == "/inventario/faltantes" and os.environ.get("SCM_MESA_MOVIMIENTOS_HABILITADOS") != "1":
+        return jsonify(error="Los ajustes directos de C66 están cerrados; usa la aprobación de sesión."), 409
+    if path in ("/unions", "/receive") and os.environ.get("SCM_MESA_MOVIMIENTOS_HABILITADOS") != "1":
         return jsonify(error="Estación 2 está en puesta en marcha. Los registros se habilitarán tras probar la balanza, la impresora y el lector."), 409
     try:
         key = UUID(request.headers["Idempotency-Key"])
@@ -95,7 +149,10 @@ def mesa_operation(operation):
     if not isinstance(body, dict) or set(body) & {"actor_id", "station_id", "ubicacion_codigo"}:
         return jsonify(error="Solicitud de estación inválida."), 422
     if path.startswith("/inventario/"):
-        result = inventory.dispatch(db.session, g.mesa_actor_id, request.method, path[len("/inventario"):], body, key)
+        result = inventory.dispatch(
+            db.session, g.mesa_actor_id, request.method, path[len("/inventario"):], body, key,
+            station_id=g.mesa_station_identity,
+        )
     elif request.method == "POST" and path in ("/unions", "/receive"):
         result = returns.dispatch(db.session, g.mesa_actor_id, g.mesa_station_id, path, body, key)
     else:

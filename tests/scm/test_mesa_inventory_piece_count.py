@@ -361,7 +361,7 @@ def test_revision_approval_post_mixed_scope_denial_and_idempotent_replay(app, re
             call(approver, "POST", f"/revision/sesiones/{opened['id']}/aprobar", {**body, "codigos": []})
         assert error.value.code in {"REVISION_SCOPE_CHANGED", "REVIEW_BLOCKED"}
         import os
-        os.environ["SCM_MESA_MOVIMIENTOS_HABILITADOS"] = "1"
+        os.environ["SCM_MESA_INVENTARIO_HABILITADO"] = "1"
         try:
             operation = uuid.uuid4()
             receipt, status = call(approver, "POST", f"/revision/sesiones/{opened['id']}/aprobar", body, operation)
@@ -372,7 +372,7 @@ def test_revision_approval_post_mixed_scope_denial_and_idempotent_replay(app, re
                 call(approver, "POST", f"/revision/sesiones/{opened['id']}/aprobar", body, uuid.uuid4())
             assert error.value.code == "REVISION_NOT_REQUESTED"
         finally:
-            os.environ.pop("SCM_MESA_MOVIMIENTOS_HABILITADOS", None)
+            os.environ.pop("SCM_MESA_INVENTARIO_HABILITADO", None)
 
 
 @pytest.mark.parametrize("note", [None, ""], ids=["omitted", "empty"])
@@ -423,11 +423,11 @@ def test_revision_approval_accepts_optional_note_without_manual_attestations(app
         if note is not None:
             body["motivo"] = note
         import os
-        os.environ["SCM_MESA_MOVIMIENTOS_HABILITADOS"] = "1"
+        os.environ["SCM_MESA_INVENTARIO_HABILITADO"] = "1"
         try:
             receipt, status = call(approver, "POST", f"/revision/sesiones/{opened['id']}/aprobar", body)
         finally:
-            os.environ.pop("SCM_MESA_MOVIMIENTOS_HABILITADOS", None)
+            os.environ.pop("SCM_MESA_INVENTARIO_HABILITADO", None)
         assert status == 201 and len(receipt["movimientos"]) == 1
         movement = ScmMesaInventarioMovimiento.query.one()
         assert movement.motivo == "Ajuste de inventario por revisión aprobada de sesión"
@@ -781,7 +781,7 @@ def _record_reweigh(actor_id, session_id, *, net, key=None):
 ])
 def test_reweigh_delta_is_approved_once_without_overwriting_production(app, review_actors, monkeypatch, old_net, new_net, delta):
     requester, approver = review_actors
-    monkeypatch.setenv("SCM_MESA_MOVIMIENTOS_HABILITADOS", "1")
+    monkeypatch.setenv("SCM_MESA_INVENTARIO_HABILITADO", "1")
     with app.app_context():
         _enable_piece_scope(requester)
         session_id, unit = _prepare_reweigh_session(requester, old_net=old_net)
@@ -826,7 +826,7 @@ def test_reweigh_delta_is_approved_once_without_overwriting_production(app, revi
 
 def test_review_preserves_found_and_missing_when_approving_a_reweigh_and_a_loss(app, review_actors, monkeypatch):
     requester, approver = review_actors
-    monkeypatch.setenv("SCM_MESA_MOVIMIENTOS_HABILITADOS", "1")
+    monkeypatch.setenv("SCM_MESA_INVENTARIO_HABILITADO", "1")
     with app.app_context():
         _enable_piece_scope(requester)
         session_id, reweighed = _prepare_reweigh_session(requester)
@@ -850,7 +850,7 @@ def test_review_preserves_found_and_missing_when_approving_a_reweigh_and_a_loss(
 
 def test_reweigh_duplicate_and_stale_are_blocked(app, review_actors, monkeypatch):
     requester, approver = review_actors
-    monkeypatch.setenv("SCM_MESA_MOVIMIENTOS_HABILITADOS", "1")
+    monkeypatch.setenv("SCM_MESA_INVENTARIO_HABILITADO", "1")
     with app.app_context():
         _enable_piece_scope(requester)
         session_id, unit = _prepare_reweigh_session(requester, old_net="10.000")
