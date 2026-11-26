@@ -184,6 +184,7 @@ class ScmMesaInventarioRepesaje(db.Model):
     __table_args__ = (
         db.UniqueConstraint("clave", name="uq_mesa_inv_repesaje_clave"),
         db.UniqueConstraint("station_id", "lectura_id", name="uq_mesa_inv_repesaje_capture"),
+        db.Index("ix_mesa_inv_repesaje_sesion_manga", "sesion_id", "manga_id", "created_at"),
         db.CheckConstraint(
             "estado IN ('PENDIENTE', 'APROBADO', 'ANULADO')",
             name="ck_mesa_inv_repesaje_estado",

@@ -1,4 +1,6 @@
 """HTTP boundary for the shared SCM count (device credentials have a different API)."""
+import hashlib
+from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -6,6 +8,7 @@ import pytest
 from flask import Flask, g
 from app.api.rutas_inventario_c66 import conteo_c66_bp
 from app.api.rutas_inventario_repesaje import repesaje_bp
+from app.api.rutas_mesa_central import mesa_bp
 
 
 @pytest.fixture
@@ -90,3 +93,21 @@ def test_reweigh_http_contract_exposes_candidate_without_c66_read(http_app):
         response = c.post("/inventario/repesaje-candidato", json={"codigo": "OF-1", "sesion_id": str(uuid4()), "zona": "Z1"})
         assert response.status_code == 200
         assert candidate.call_args.args[1] == 73
+
+
+def test_station_cannot_approve_revision_even_when_account_has_adjust_capability(app):
+    station_token = "station-secret"
+    station = SimpleNamespace(
+        token_hash=hashlib.sha256(station_token.encode()).hexdigest(),
+        estado_admin="ACTIVA", station_id="station-2",
+    )
+    actor = SimpleNamespace(id=73, codigo="ESTACION-2", activo=True)
+    path = "app.api.rutas_mesa_central"
+    with patch(path + ".db.session.scalar", side_effect=[station, actor]):
+        response = app.test_client().post(
+            "/api/integration/v1/mesa/inventario/revision/sesiones/00000000-0000-0000-0000-000000000001/aprobar",
+            headers={"Authorization": f"Bearer {station_token}", "Idempotency-Key": str(uuid4())},
+            json={"version_revision": "0" * 64, "codigos": []},
+        )
+    assert response.status_code == 403
+    assert response.get_json()["error"]["code"] == "STATION_APPROVAL_FORBIDDEN"

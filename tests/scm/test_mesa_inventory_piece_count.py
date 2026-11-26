@@ -19,7 +19,7 @@ from app.models.scm_mesa_inventory import ScmMesaInventarioManga, ScmMesaInventa
 from app.models.scm_mesa_returns import ScmMesaRetornoUnion
 from app.models.scm_ot import ScmEtiquetaManga, ScmManga, ScmTrabajoImpresionManga
 from app.models.trabajador import RolOperativo, ScmCapacidad, Trabajador
-from app.services.scm_mesa_inventory import _revision_measurement_values, dispatch, vista_state, vista_state_conteo, vista_revision_sesion
+from app.services.scm_mesa_inventory import _revision_measurement_values, _select_revision_control, dispatch, repesaje_etiqueta, vista_state, vista_state_conteo, vista_revision_sesion
 from app.services.scm_service_support import ScmServiceError
 
 
@@ -803,6 +803,15 @@ def test_reweigh_delta_is_approved_once_without_overwriting_production(app, revi
         assert rep.estado == "APROBADO" and rep.aprobada_por_id == approver and rep.aprobada_at is not None
         if delta == "0.000":
             assert approve["movimientos"] == []
+        next_session, status = call(requester, "POST", "/sesiones", {
+            "nombre": "Repesaje posterior", "piezas": ["Tapa"], "zona": ZONE,
+            "clave": f"repesaje-next-{uuid.uuid4()}",
+        })
+        assert status == 201
+        next_candidate = call(requester, "POST", "/repesaje-candidato", {
+            "codigo": "CENTRAL-TAPA-VERDE", "sesion_id": next_session["id"], "zona": ZONE,
+        })
+        assert next_candidate["neto"] == new_net
 
 
 def test_reweigh_duplicate_and_stale_are_blocked(app, review_actors, monkeypatch):
@@ -832,3 +841,18 @@ def test_reweigh_duplicate_and_stale_are_blocked(app, review_actors, monkeypatch
                 "version_revision": detail["version_revision"], "codigos": ["CENTRAL-TAPA-VERDE"],
             })
         assert stale.value.code in {"REVIEW_BLOCKED", "REVISION_STALE"}
+
+
+def test_reweigh_label_date_uses_capture_in_lima_and_keeps_turno_absent(app, review_actors):
+    requester, _approver = review_actors
+    with app.app_context():
+        _enable_piece_scope(requester)
+        session_id, _unit = _prepare_reweigh_session(requester, old_net="10.000")
+        response, status = _record_reweigh(requester, session_id, net="8.000")
+        assert status == 201
+        rep = ScmMesaInventarioRepesaje.query.one()
+        rep.captura_at = datetime(2026, 11, 27, 4, 30, tzinfo=timezone.utc)  # 23:30 in Lima on Nov 26
+        db.session.commit()
+        label = repesaje_etiqueta(db.session, requester, response["repesaje_id"])
+        assert label["fecha"] == "2026-11-26"
+        assert label["turno"] is None

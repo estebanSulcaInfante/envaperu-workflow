@@ -15,6 +15,7 @@ import os
 import uuid
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import selectinload
@@ -62,6 +63,7 @@ QUANTUM = Decimal("0.001")
 STATION_ID = "ESTACION-2"
 SALDO_KEY = "PRODUCCION_KG"
 ZONE_IDS = {item[0] for item in ZONES}
+LIMA = ZoneInfo("America/Lima")
 
 
 def _now():
@@ -1107,10 +1109,18 @@ def vista_sesiones_repesaje(session, actor_id):
         or "PIEZA_COLOR" not in scope["classes"].get(location.almacen_id, set())
     ):
         raise ScmServiceError("LOCATION_NOT_FOUND", "La cuenta no tiene ámbito de piezas en PRODUCCION_KG.", status_code=404)
-    rows = session.scalars(select(ScmMesaInventarioSesion).where(
+    query = select(ScmMesaInventarioSesion).where(
         ScmMesaInventarioSesion.nombre.is_not(None),
         ScmMesaInventarioSesion.estado == "ABIERTA",
-    ).order_by(ScmMesaInventarioSesion.created_at.desc())).all()
+    )
+    if scope["configured"] and not scope["transversal"]:
+        hidden_zones = select(ScmUbicacionInventario.codigo).where(
+            ScmUbicacionInventario.codigo.in_(ZONE_IDS),
+            or_(ScmUbicacionInventario.almacen_id.is_(None),
+                ScmUbicacionInventario.almacen_id.not_in(scope["warehouse_ids"])),
+        )
+        query = query.where(ScmMesaInventarioSesion.zona_id.not_in(hidden_zones))
+    rows = session.scalars(query.order_by(ScmMesaInventarioSesion.created_at.desc())).all()
     return {
         "sesiones": [{"id": str(item.id), "nombre": item.nombre} for item in rows],
         "zonas": [{"id": key, "nombre": name} for key, name in ZONES],
@@ -1216,6 +1226,14 @@ def _project_kardex_reweigh_delta(session, *, actor_id, operation_id, repesaje, 
     existence.version += 1
     unit.kg_verificados, unit.kg_verificados_at = new_net, _now()
     unit.version += 1
+    # Keep the Mesa observation shadow coherent with the canonical existence;
+    # production pesaje facts remain immutable and are never overwritten.
+    manga.neto_kg = new_net
+    manga.bruto_kg = repesaje.bruto_kg
+    manga.tara_kg = repesaje.tara_kg
+    manga.kardex_existence_id = existence.id
+    manga.estado = "DISPONIBLE"
+    manga.version += 1
     session.flush()
     return movement, existence
 
@@ -1350,6 +1368,13 @@ def repesaje_etiqueta(session, actor_id, repesaje_id):
         raise ScmServiceError("REPESAJE_NOT_FOUND", "La manga del repesaje no existe.", status_code=404)
     unit = session.get(ScmUnidadFisicaKg, manga.unidad_fisica_id)
     article = session.get(ScmArticulo, manga.articulo_id)
+    location = session.scalar(select(ScmUbicacionInventario).where(
+        ScmUbicacionInventario.codigo == SALDO_KEY,
+        ScmUbicacionInventario.activo.is_(True),
+    ))
+    if location is None:
+        raise ScmServiceError("LOCATION_NOT_FOUND", "La ubicación PRODUCCION_KG no está configurada.", status_code=409)
+    assert_location_scope(session, actor_id=actor_id, location=location, article_class=article.clase if article else None)
     # The reweigh stores the exact production sticker snapshot.  Never resolve
     # a newer label after an output/custody transition: reprinting must remain
     # an immutable reproduction of the recorded observation.
@@ -1364,7 +1389,14 @@ def repesaje_etiqueta(session, actor_id, repesaje_id):
             payload = snapshot.payload_json if snapshot is not None and isinstance(snapshot.payload_json, dict) else {}
         except (ValueError, TypeError):
             payload = {}
-    turno = repesaje.turno or payload.get("turno") or payload.get("shift")
+    # A production-label turno is not silently relabelled as a repesaje
+    # turno.  Only an explicit station capture value is authoritative here;
+    # otherwise the contract truthfully returns null.
+    turno = repesaje.turno
+    captured_at = repesaje.captura_at or repesaje.created_at
+    if captured_at is not None and captured_at.tzinfo is None:
+        captured_at = captured_at.replace(tzinfo=timezone.utc)
+    fecha = captured_at.astimezone(LIMA).date().isoformat() if captured_at is not None else None
     return {
         "codigo": manga.codigo,
         "pieza": repesaje.pieza_snapshot,
@@ -1374,7 +1406,7 @@ def repesaje_etiqueta(session, actor_id, repesaje_id):
         "neto": _fmt(repesaje.neto_kg),
         "label_id": label_id,
         "qr_value": qr_value,
-        "fecha": _iso(repesaje.created_at),
+        "fecha": fecha,
         "turno": turno,
     }
 

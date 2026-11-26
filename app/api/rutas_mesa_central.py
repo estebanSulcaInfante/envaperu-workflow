@@ -70,6 +70,16 @@ def mesa_operation(operation):
             return jsonify(inventory.candidato_repesaje(db.session, g.mesa_actor_id, body))
         except ScmServiceError:
             raise
+    if (
+        request.method == "POST"
+        and path.startswith("/inventario/revision/sesiones/")
+        and path.endswith("/aprobar")
+    ):
+        raise ScmServiceError(
+            "STATION_APPROVAL_FORBIDDEN",
+            "La cuenta de Estación 2 no puede aprobar revisiones de conteo.",
+            status_code=403,
+        )
     if os.environ.get("SCM_MESA_MOVIMIENTOS_HABILITADOS") != "1":
         return jsonify(error="Estación 2 está en puesta en marcha. Los registros se habilitarán tras probar la balanza, la impresora y el lector."), 409
     try:
