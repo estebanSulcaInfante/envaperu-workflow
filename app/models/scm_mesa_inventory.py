@@ -172,6 +172,67 @@ class ScmMesaInventarioPesaje(db.Model):
     manga = db.relationship("ScmMesaInventarioManga")
 
 
+class ScmMesaInventarioRepesaje(db.Model):
+    """A reweigh observation pending the session's independent approval.
+
+    This is deliberately separate from ``ScmPesajeManga`` and from the
+    production measurement tables: recording a reweigh must not replace the
+    production fact before a second authorised user approves its delta.
+    """
+
+    __tablename__ = "scm_mesa_inventario_repesaje"
+    __table_args__ = (
+        db.UniqueConstraint("clave", name="uq_mesa_inv_repesaje_clave"),
+        db.UniqueConstraint("station_id", "lectura_id", name="uq_mesa_inv_repesaje_capture"),
+        db.CheckConstraint(
+            "estado IN ('PENDIENTE', 'APROBADO', 'ANULADO')",
+            name="ck_mesa_inv_repesaje_estado",
+        ),
+    )
+
+    id = db.Column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    sesion_id = db.Column(
+        Uuid(as_uuid=True),
+        db.ForeignKey("scm_mesa_inventario_sesion.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    manga_id = db.Column(
+        Uuid(as_uuid=True),
+        db.ForeignKey("scm_mesa_inventario_manga.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    zona_hallazgo = db.Column(db.String(64), nullable=False)
+    bruto_kg = db.Column(db.Numeric(15, 3), nullable=False)
+    tara_kg = db.Column(db.Numeric(15, 3), nullable=False)
+    neto_kg = db.Column(db.Numeric(15, 3), nullable=False)
+    neto_anterior_kg = db.Column(db.Numeric(15, 3), nullable=False)
+    lectura_id = db.Column(db.String(120), nullable=False)
+    station_id = db.Column(db.String(80), nullable=False)
+    captura_base = db.Column(db.String(2), nullable=True)
+    captura_kg = db.Column(db.Numeric(15, 3), nullable=True)
+    captura_at = db.Column(db.DateTime(timezone=True), nullable=True)
+    label_id = db.Column(db.String(80), nullable=True)
+    qr_value = db.Column(db.String(512), nullable=True)
+    turno = db.Column(db.String(80), nullable=True)
+    pieza_snapshot = db.Column(db.String(160), nullable=True)
+    color_snapshot = db.Column(db.String(160), nullable=True)
+    unidad_version = db.Column(db.Integer, nullable=True)
+    existencia_id_snapshot = db.Column(Uuid(as_uuid=True), nullable=True)
+    existencia_version = db.Column(db.Integer, nullable=True)
+    clave = db.Column(db.String(120), nullable=False)
+    estado = db.Column(db.String(16), nullable=False, default="PENDIENTE", server_default="PENDIENTE")
+    actor_id = db.Column(db.Integer, db.ForeignKey("trabajador.id", ondelete="RESTRICT"), nullable=False)
+    aprobada_por_id = db.Column(db.Integer, db.ForeignKey("trabajador.id", ondelete="RESTRICT"), nullable=True)
+    aprobada_at = db.Column(db.DateTime(timezone=True), nullable=True)
+    operation_id = db.Column(Uuid(as_uuid=True), db.ForeignKey("scm_operacion.operation_id", ondelete="RESTRICT"), nullable=True)
+    created_at = db.Column(db.DateTime(timezone=True), nullable=False, default=utc_now, server_default=db.func.now())
+
+    sesion = db.relationship("ScmMesaInventarioSesion")
+    manga = db.relationship("ScmMesaInventarioManga")
+    actor = db.relationship("Trabajador", foreign_keys=[actor_id])
+    aprobada_por = db.relationship("Trabajador", foreign_keys=[aprobada_por_id])
+
+
 class ScmMesaInventarioRevision(db.Model):
     __tablename__ = "scm_mesa_inventario_revision"
     # A manga may have many historical reviews, but only one live token at a

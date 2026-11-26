@@ -58,7 +58,7 @@ def create_app():
     # --- IMPORTAR MODELOS ---
     # Es crucial importar los modelos aquí para que SQLAlchemy los registre
     # antes de que cualquier blueprint intente usarlos.
-    from app.models import correlativo_catalogo, orden, lote, materiales, recetas, producto, registro, control_peso, scm_catalogos, scm_recepcion, scm_ot, scm_inventory, scm_warehouse, scm_internal_supply, scm_assembly_execution, scm_reproceso, scm_product_onboarding, trabajador, maquina, estacion_pesaje, legacy_pesaje, scm_postpesaje_reprint, scm_quality
+    from app.models import correlativo_catalogo, orden, lote, materiales, recetas, producto, registro, control_peso, scm_catalogos, scm_recepcion, scm_ot, scm_inventory, scm_warehouse, scm_internal_supply, scm_assembly_execution, scm_reproceso, scm_product_onboarding, trabajador, maquina, estacion_pesaje, legacy_pesaje, scm_postpesaje_reprint, scm_quality, scm_mesa_inventory
 
     # --- REGISTRO DE RUTAS ---
     from app.api.rutas_produccion import produccion_bp
@@ -97,7 +97,9 @@ def create_app():
     app.register_blueprint(scm_warehouse_bp, url_prefix='/api/scm/v1')
     from app.api.rutas_mesa_central import mesa_bp
     from app.api.rutas_inventario_c66 import conteo_c66_bp
+    from app.api.rutas_inventario_repesaje import repesaje_bp
     app.register_blueprint(conteo_c66_bp, url_prefix='/api/scm/v1/inventario-c66')
+    app.register_blueprint(repesaje_bp, url_prefix='/api/scm/v1/inventario')
     app.register_blueprint(mesa_bp, url_prefix='/api/integration/v1/mesa')
     app.register_blueprint(scm_kg_pt_bp, url_prefix='/api/scm/v1')
     app.register_blueprint(talonarios_bp)

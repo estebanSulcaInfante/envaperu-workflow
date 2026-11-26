@@ -232,6 +232,7 @@ from app.models.scm_mesa_inventory import (
     ScmMesaInventarioLectura,
     ScmMesaInventarioNoHabida,
     ScmMesaInventarioPesaje,
+    ScmMesaInventarioRepesaje,
     ScmMesaInventarioRevision,
     ScmMesaInventarioMovimiento,
     ScmMesaInventarioSolicitud,

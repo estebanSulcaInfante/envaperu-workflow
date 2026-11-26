@@ -3,6 +3,7 @@
 import json
 import uuid
 from datetime import datetime, timezone
+from decimal import Decimal
 from types import SimpleNamespace
 
 import pytest
@@ -11,10 +12,10 @@ from sqlalchemy import event
 from app.extensions import db
 from app.models.scm_articulos import ScmArticulo
 from app.models.scm_inventory import ScmUbicacionInventario
-from app.models.scm_inventory_operations import ScmAlmacen
+from app.models.scm_inventory_operations import ScmAlmacen, ScmAlmacenTrabajador
 from app.models.scm_inventory_kg import ScmExistenciaMangaKg, ScmMedicionUnidadKg, ScmMovimientoInventarioKg, ScmSaldoInventarioKg, ScmUnidadFisicaKg
 from app.models.scm_auditoria import ScmOperacion
-from app.models.scm_mesa_inventory import ScmMesaInventarioManga, ScmMesaInventarioMovimiento, ScmMesaInventarioRevisionSolicitud
+from app.models.scm_mesa_inventory import ScmMesaInventarioManga, ScmMesaInventarioMovimiento, ScmMesaInventarioRevisionSolicitud, ScmMesaInventarioRepesaje
 from app.models.scm_mesa_returns import ScmMesaRetornoUnion
 from app.models.scm_ot import ScmEtiquetaManga, ScmManga, ScmTrabajoImpresionManga
 from app.models.trabajador import RolOperativo, ScmCapacidad, Trabajador
@@ -723,3 +724,111 @@ def test_typed_of_codes_have_json_prepesaje_parity_including_materialized_shadow
         confirmed, status = dispatch(db.session, count_actor, "POST", "/confirmaciones", confirm_body, confirm_operation)
         replay, replay_status = dispatch(db.session, count_actor, "POST", "/confirmaciones", confirm_body, confirm_operation)
         assert status == 201 and replay_status == 201 and replay == confirmed
+
+
+def _enable_piece_scope(actor_id):
+    warehouse = ScmAlmacen.query.filter_by(codigo="WH-MESA-COUNT").one()
+    if not ScmAlmacenTrabajador.query.filter_by(almacen_id=warehouse.id, trabajador_id=actor_id).first():
+        db.session.add(ScmAlmacenTrabajador(
+            almacen_id=warehouse.id, trabajador_id=actor_id,
+            clases_articulo_json=["PIEZA_COLOR"], asignado_por_id=actor_id,
+        ))
+        db.session.commit()
+
+
+def _prepare_reweigh_session(actor_id, *, old_net="10.000"):
+    unit = ScmUnidadFisicaKg.query.filter_by(codigo="CENTRAL-TAPA-VERDE").one()
+    existence = ScmExistenciaMangaKg.query.filter_by(unidad_fisica_kg_id=unit.id).one()
+    balance = db.session.get(ScmSaldoInventarioKg, existence.saldo_id)
+    unit.kg_verificados = existence.cantidad_fisica_kg = existence.peso_neto_snapshot_kg = balance.cantidad_fisica_kg = old_net
+    db.session.commit()
+    opened, status = call(actor_id, "POST", "/sesiones", {
+        "nombre": "Repesaje Tapa", "piezas": ["Tapa"], "zona": ZONE,
+        "clave": f"repesaje-session-{uuid.uuid4()}",
+    })
+    assert status == 201
+    return opened["id"], unit
+
+
+def _record_reweigh(actor_id, session_id, *, net, key=None):
+    key = key or str(uuid.uuid4())
+    candidate = call(actor_id, "POST", "/repesaje-candidato", {
+        "codigo": "CENTRAL-TAPA-VERDE", "sesion_id": session_id, "zona": ZONE,
+    })
+    assert candidate["codigo"] == "CENTRAL-TAPA-VERDE"
+    bruto = (Decimal(net) + Decimal("1.000")).quantize(Decimal("0.001"))
+    return call(actor_id, "POST", "/repesajes", {
+        "sesion_id": session_id, "codigo": "CENTRAL-TAPA-VERDE", "zona": ZONE,
+        "bruto": str(bruto), "tara": "1.000", "clave": key,
+        "captura": {"token": f"capture-{key}", "codigo": "CENTRAL-TAPA-VERDE", "kg": str(bruto), "base": "NT"},
+    }, uuid.UUID(key))
+
+
+@pytest.mark.parametrize(("old_net", "new_net", "delta"), [
+    ("10.000", "8.000", "-2.000"),
+    ("8.000", "10.000", "2.000"),
+    ("8.000", "8.000", "0.000"),
+])
+def test_reweigh_delta_is_approved_once_without_overwriting_production(app, review_actors, monkeypatch, old_net, new_net, delta):
+    requester, approver = review_actors
+    monkeypatch.setenv("SCM_MESA_MOVIMIENTOS_HABILITADOS", "1")
+    with app.app_context():
+        _enable_piece_scope(requester)
+        session_id, unit = _prepare_reweigh_session(requester, old_net=old_net)
+        response, status = _record_reweigh(requester, session_id, net=new_net)
+        assert status == 201
+        assert response["diferencia"] == delta
+        assert ScmMesaInventarioRepesaje.query.count() == 1
+        # The observation is not stock yet.
+        assert str(unit.kg_verificados) == old_net
+        call(requester, "POST", f"/sesiones/{session_id}/lecturas", {"codigo": "CENTRAL-TAPA-AZUL", "zona": ZONE})
+        closed, status = call(requester, "POST", f"/sesiones/{session_id}/cerrar", {
+            "cobertura": True, "marcar_no_habidas": False, "no_habidas": [], "solicitar_revision": True,
+        })
+        assert status == 200 and closed["solicitud_revision"]
+        detail = vista_revision_sesion(db.session, requester, session_id)
+        row = next(item for item in detail["mangas"] if item["codigo"] == "CENTRAL-TAPA-VERDE")
+        assert row["neto_anterior_kg"] == old_net
+        assert row["neto_repesado_kg"] == new_net
+        assert row["diferencia_repesaje_kg"] == delta
+        approve, status = call(approver, "POST", f"/revision/sesiones/{session_id}/aprobar", {
+            "version_revision": detail["version_revision"],
+            "codigos": [] if delta == "0.000" else ["CENTRAL-TAPA-VERDE"],
+            "cobertura": True, "movimientos_revisados": True, "busqueda": True,
+        })
+        assert status == 201
+        existence = ScmExistenciaMangaKg.query.filter_by(unidad_fisica_kg_id=unit.id).one()
+        assert str(existence.cantidad_fisica_kg) == new_net if delta != "0.000" else str(existence.cantidad_fisica_kg) == old_net
+        rep = ScmMesaInventarioRepesaje.query.one()
+        assert rep.estado == "APROBADO" and rep.aprobada_por_id == approver and rep.aprobada_at is not None
+        if delta == "0.000":
+            assert approve["movimientos"] == []
+
+
+def test_reweigh_duplicate_and_stale_are_blocked(app, review_actors, monkeypatch):
+    requester, approver = review_actors
+    monkeypatch.setenv("SCM_MESA_MOVIMIENTOS_HABILITADOS", "1")
+    with app.app_context():
+        _enable_piece_scope(requester)
+        session_id, unit = _prepare_reweigh_session(requester, old_net="10.000")
+        key = str(uuid.uuid4())
+        first, status = _record_reweigh(requester, session_id, net="8.000", key=key)
+        assert status == 201
+        with pytest.raises(ScmServiceError) as duplicate:
+            _record_reweigh(requester, session_id, net="8.500", key=str(uuid.uuid4()))
+        assert duplicate.value.code == "REPESAJE_DUPLICATE"
+        existence = ScmExistenciaMangaKg.query.filter_by(unidad_fisica_kg_id=unit.id).one()
+        existence.cantidad_fisica_kg = "9.000"
+        db.session.commit()
+        call(requester, "POST", f"/sesiones/{session_id}/lecturas", {"codigo": "CENTRAL-TAPA-AZUL", "zona": ZONE})
+        call(requester, "POST", f"/sesiones/{session_id}/cerrar", {
+            "cobertura": True, "marcar_no_habidas": False, "no_habidas": [], "solicitar_revision": True,
+        })
+        detail = vista_revision_sesion(db.session, requester, session_id)
+        row = next(item for item in detail["mangas"] if item["codigo"] == "CENTRAL-TAPA-VERDE")
+        assert row["bloquea_sesion"] is True and row["aprobable"] is False
+        with pytest.raises(ScmServiceError) as stale:
+            call(approver, "POST", f"/revision/sesiones/{session_id}/aprobar", {
+                "version_revision": detail["version_revision"], "codigos": ["CENTRAL-TAPA-VERDE"],
+            })
+        assert stale.value.code in {"REVIEW_BLOCKED", "REVISION_STALE"}

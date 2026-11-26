@@ -5,6 +5,7 @@ from uuid import uuid4
 import pytest
 from flask import Flask, g
 from app.api.rutas_inventario_c66 import conteo_c66_bp
+from app.api.rutas_inventario_repesaje import repesaje_bp
 
 
 @pytest.fixture
@@ -70,3 +71,22 @@ def test_web_exposes_review_queue_and_commands_with_separate_capability(http_app
         assert response.status_code == 201
         assert authorize.call_args.kwargs == {"capability": "INVENTARIO_AJUSTAR"}
         assert command.call_args.args[1:] == (73, "POST", "/faltantes", body, key)
+
+
+def test_reweigh_http_contract_exposes_candidate_without_c66_read(http_app):
+    http_app.register_blueprint(repesaje_bp, url_prefix="/inventario")
+
+    @http_app.before_request
+    def fixture_verified_session():
+        g.scm_actor_id = 73
+
+    c = http_app.test_client()
+    path = "app.api.rutas_inventario_repesaje"
+    with patch(path + ".load_actor_any"), patch(path + ".load_actor"), \
+            patch(path + ".inventory.vista_sesiones_repesaje", return_value={"sesiones": [], "zonas": []}) as sessions, \
+            patch(path + ".inventory.candidato_repesaje", return_value={"codigo": "OF-1"}) as candidate:
+        assert c.get("/inventario/sesiones-repesaje").status_code == 200
+        assert sessions.call_args.args[1] == 73
+        response = c.post("/inventario/repesaje-candidato", json={"codigo": "OF-1", "sesion_id": str(uuid4()), "zona": "Z1"})
+        assert response.status_code == 200
+        assert candidate.call_args.args[1] == 73

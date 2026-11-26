@@ -51,11 +51,25 @@ def mesa_operation(operation):
             return jsonify(returns.vista_state(db.session, g.mesa_actor_id))
         if path == "/inventario/estado":
             return jsonify(inventory.vista_state(db.session, g.mesa_actor_id))
+        if path == "/inventario/sesiones-repesaje":
+            return jsonify(inventory.vista_sesiones_repesaje(db.session, g.mesa_actor_id))
         parts = operation.split("/")
+        if len(parts) == 4 and parts[0] == "inventario" and parts[1] == "repesajes" and parts[3] == "etiqueta":
+            return jsonify(inventory.repesaje_etiqueta(db.session, g.mesa_actor_id, parts[2]))
         if len(parts) == 3 and parts[1] == "etiqueta" and parts[0] in ("inventario", "retornos"):
             service = inventory if parts[0] == "inventario" else returns
             return jsonify(service.label(db.session, g.mesa_actor_id, parts[2]))
         return jsonify(error="Consulta de estación desconocida."), 404
+    # Candidate lookup is read-only and must remain available while the
+    # productive movement gate is closed.
+    if path == "/inventario/repesaje-candidato":
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict):
+            return jsonify(error="Solicitud de estación inválida."), 422
+        try:
+            return jsonify(inventory.candidato_repesaje(db.session, g.mesa_actor_id, body))
+        except ScmServiceError:
+            raise
     if os.environ.get("SCM_MESA_MOVIMIENTOS_HABILITADOS") != "1":
         return jsonify(error="Estación 2 está en puesta en marcha. Los registros se habilitarán tras probar la balanza, la impresora y el lector."), 409
     try:

@@ -40,6 +40,7 @@ from app.models.scm_mesa_inventory import (
     ScmMesaInventarioManga,
     ScmMesaInventarioMovimiento,
     ScmMesaInventarioPesaje,
+    ScmMesaInventarioRepesaje,
     ScmMesaInventarioRevision,
     ScmMesaInventarioRevisionSolicitud,
     ScmMesaInventarioSesion,
@@ -293,6 +294,19 @@ def _named_pending(session, session_obj):
     )).all()
     cutoff = session_obj.corte_at or session_obj.created_at
     found.update(row.codigo for row in rows if _at_or_after(row.created_at, cutoff))
+    # A direct station-2 reweigh is also a physical finding.  It does not
+    # require a preceding C66 reading, so it must close the named-session
+    # pending list without manufacturing a duplicate reading row.
+    reweigh_rows = session.execute(select(
+        ScmMesaInventarioManga.codigo, ScmMesaInventarioRepesaje.created_at,
+    ).join(
+        ScmMesaInventarioRepesaje,
+        ScmMesaInventarioRepesaje.manga_id == ScmMesaInventarioManga.id,
+    ).where(
+        ScmMesaInventarioRepesaje.sesion_id == session_obj.id,
+        ScmMesaInventarioRepesaje.estado != "ANULADO",
+    )).all()
+    found.update(row.codigo for row in reweigh_rows if _at_or_after(row.created_at, cutoff))
     eligible = set()
     eligible.update(unit.codigo for unit in _eligible_named_units(session, codes=expected, cutoff=session_obj.corte_at))
     excluded = set(session.scalars(select(ScmMesaInventarioManga.codigo).join(
@@ -1004,6 +1018,367 @@ def _article_color(article):
     return getattr(getattr(variant, "color_produccion_rel", None), "nombre", None)
 
 
+def _reweigh_session(session, actor_id, session_id, *, lock=False):
+    """Load an open named count used by the station-2 reweigh workflow."""
+    count = _session(session, actor_id, session_id, lock=lock)
+    if not _is_named_session(count):
+        raise ScmServiceError(
+            "SESSION_NOT_NAMED",
+            "El repesaje requiere una sesión abierta por pieza.",
+            status_code=409,
+        )
+    if count.estado != "ABIERTA":
+        raise ScmServiceError("SESSION_CLOSED", "La sesión ya está cerrada.", status_code=409)
+    return count
+
+
+def _reweigh_context(session, actor_id, session_obj, raw_code, *, lock=False):
+    """Resolve a canonical identity without creating a Mesa shadow.
+
+    Candidate lookup is intentionally read-only.  The actual POST may then
+    materialise the observational shadow through ``_manga_by_code``.
+    """
+    raw_code = _text(raw_code, "codigo", max_length=512)
+    shadow = session.scalar(select(ScmMesaInventarioManga).where(
+        ScmMesaInventarioManga.codigo == raw_code,
+    ))
+    # Repesaje only accepts the currently resolvable production identity.  The
+    # historical BAJA_COMPROBADA reappearance escape hatch is intentionally
+    # not part of this station flow when no active existence remains.
+    unit = _resolve_unit(session, raw_code, lock=lock)
+    if unit is None:
+        raise ScmServiceError("QR_NOT_FOUND", "El QR o código no corresponde a una identidad global.", status_code=404)
+    canonical_code = unit.codigo
+    expected = set(session_obj.esperadas_json or [])
+    if canonical_code not in expected:
+        raise ScmServiceError(
+            "PIECE_OUT_OF_SCOPE",
+            "La identidad no pertenece al corte de la sesión seleccionada.",
+            status_code=409,
+            details={"codigo": canonical_code},
+        )
+    if shadow is None:
+        shadow = session.scalar(select(ScmMesaInventarioManga).where(
+            ScmMesaInventarioManga.unidad_fisica_id == unit.id,
+        ))
+    existence = _production_existence(session, unit)
+    if existence is not None and existence.estado_calidad not in {"SIN_CONTROL", "LIBERADA"}:
+        raise ScmServiceError("IDENTITY_NOT_ELIGIBLE", "La existencia no está liberada para repesaje.", status_code=409)
+    net = existence.cantidad_fisica_kg if existence is not None else None
+    if net is None:
+        raise ScmServiceError(
+            "IDENTITY_NOT_ELIGIBLE",
+            "La identidad no tiene un neto vigente en PRODUCCION_KG.",
+            status_code=409,
+        )
+    article = session.get(ScmArticulo, unit.articulo_scm_id)
+    location = session.scalar(select(ScmUbicacionInventario).where(
+        ScmUbicacionInventario.codigo == SALDO_KEY,
+        ScmUbicacionInventario.activo.is_(True),
+    ))
+    if location is None:
+        raise ScmServiceError("LOCATION_NOT_FOUND", "La ubicación PRODUCCION_KG no está configurada.", status_code=409)
+    assert_location_scope(session, actor_id=actor_id, location=location, article_class=article.clase if article else None)
+    return {
+        "codigo": canonical_code,
+        "unit": unit,
+        "manga": shadow,
+        "existence": existence,
+        "neto_anterior": Decimal(net).quantize(QUANTUM),
+        "article": article,
+        "pieza": next(iter(sorted(_piece_names(article))), None),
+        "color": _article_color(article),
+        "zona_anterior": shadow.zona_hallazgo if shadow is not None else None,
+    }
+
+
+def vista_sesiones_repesaje(session, actor_id):
+    """List only open named sessions available to station-2."""
+    _count_actor(session, actor_id)
+    location = session.scalar(select(ScmUbicacionInventario).where(
+        ScmUbicacionInventario.codigo == SALDO_KEY,
+        ScmUbicacionInventario.activo.is_(True),
+    ))
+    if location is None:
+        raise ScmServiceError("LOCATION_NOT_FOUND", "La ubicación PRODUCCION_KG no está configurada.", status_code=409)
+    scope = warehouse_scope(session, actor_id=actor_id)
+    if scope["configured"] and not scope["transversal"] and (
+        location.almacen_id not in scope["warehouse_ids"]
+        or "PIEZA_COLOR" not in scope["classes"].get(location.almacen_id, set())
+    ):
+        raise ScmServiceError("LOCATION_NOT_FOUND", "La cuenta no tiene ámbito de piezas en PRODUCCION_KG.", status_code=404)
+    rows = session.scalars(select(ScmMesaInventarioSesion).where(
+        ScmMesaInventarioSesion.nombre.is_not(None),
+        ScmMesaInventarioSesion.estado == "ABIERTA",
+    ).order_by(ScmMesaInventarioSesion.created_at.desc())).all()
+    return {
+        "sesiones": [{"id": str(item.id), "nombre": item.nombre} for item in rows],
+        "zonas": [{"id": key, "nombre": name} for key, name in ZONES],
+    }
+
+
+def candidato_repesaje(session, actor_id, data):
+    """Read-only QR/code resolution for the repesaje station flow."""
+    actor = _count_actor(session, actor_id)
+    session_obj = _reweigh_session(session, actor.id, data.get("sesion_id"))
+    context = _reweigh_context(session, actor.id, session_obj, data.get("codigo"))
+    requested_zone = _assert_zone(session, actor.id, data.get("zona"))
+    if requested_zone not in _session_zones(session_obj):
+        raise ScmServiceError("ZONE_OUT_OF_SCOPE", "La zona no pertenece al alcance de la sesión.", status_code=409)
+    previous = context["zona_anterior"]
+    return {
+        "codigo": context["codigo"],
+        "sesion_id": str(session_obj.id),
+        "pieza": context["pieza"],
+        "color": context["color"],
+        "neto": _fmt(context["neto_anterior"]),
+        "zona": requested_zone,
+        "zona_anterior": previous,
+        "confirmar_zona": bool(previous and previous != requested_zone),
+    }
+
+
+def _project_kardex_reweigh_delta(session, *, actor_id, operation_id, repesaje, manga, delta, new_net, reason):
+    """Apply a reweigh delta while retaining the same physical identity."""
+    unit = session.get(ScmUnidadFisicaKg, manga.unidad_fisica_id, with_for_update=True)
+    if unit is None or unit.estado != "ACTIVA":
+        raise ScmServiceError("IDENTITY_NOT_ACTIVE", "La identidad ya no está activa.", status_code=409)
+    if session.scalar(select(ScmReservaUnidadKg.id).where(
+        ScmReservaUnidadKg.unidad_id == unit.id,
+        ScmReservaUnidadKg.estado == "ACTIVA",
+    ).with_for_update()) is not None:
+        raise ScmServiceError("IDENTITY_RESERVED", "La identidad tiene una reserva o custodia activa.", status_code=409)
+    if session.scalar(select(ScmRetiroArmadoKgItem.id).join(ScmRetiroArmadoKg).where(
+        ScmRetiroArmadoKgItem.unidad_id == unit.id,
+        ScmRetiroArmadoKg.estado.in_(("ABIERTO", "CONCILIACION_PENDIENTE")),
+    ).with_for_update()) is not None:
+        raise ScmServiceError("IDENTITY_IN_CUSTODY", "La identidad está en custodia de Armado.", status_code=409)
+    existence = _active_existence(session, unit.id, lock=True)
+    if existence is None:
+        raise ScmServiceError("KARDEX_EXISTENCE_NOT_FOUND", "La identidad no tiene existencia canónica activa.", status_code=409)
+    if existence.estado_calidad not in {"SIN_CONTROL", "LIBERADA"}:
+        raise ScmServiceError("IDENTITY_NOT_ELIGIBLE", "La existencia no está liberada para repesaje.", status_code=409)
+    if (
+        repesaje.unidad_version is not None and unit.version != repesaje.unidad_version
+    ) or (
+        repesaje.existencia_id_snapshot is not None and existence.id != repesaje.existencia_id_snapshot
+    ) or (
+        repesaje.existencia_version is not None and existence.version != repesaje.existencia_version
+    ):
+        raise ScmServiceError("REPESAJE_STALE", "La identidad o su existencia cambió después del repesaje.", status_code=409)
+    if session.scalar(select(ScmReservaUnidadKg.id).where(
+        ScmReservaUnidadKg.unidad_id == unit.id,
+        or_(
+            ScmReservaUnidadKg.created_at > repesaje.created_at,
+            ScmReservaUnidadKg.released_at > repesaje.created_at,
+        ),
+    ).limit(1)) is not None:
+        raise ScmServiceError("REPESAJE_STALE", "La reserva de la identidad cambió después del repesaje.", status_code=409)
+    if session.scalar(select(ScmRetiroArmadoKgItem.id).join(ScmRetiroArmadoKg).where(
+        ScmRetiroArmadoKgItem.unidad_id == unit.id,
+        or_(
+            ScmRetiroArmadoKg.created_at > repesaje.created_at,
+            ScmRetiroArmadoKg.updated_at > repesaje.created_at,
+        ),
+    ).limit(1)) is not None:
+        raise ScmServiceError("REPESAJE_STALE", "La custodia de la identidad cambió después del repesaje.", status_code=409)
+    current_net = Decimal(existence.cantidad_fisica_kg).quantize(QUANTUM)
+    expected_net = Decimal(repesaje.neto_anterior_kg).quantize(QUANTUM)
+    if current_net != expected_net:
+        raise ScmServiceError("REPESAJE_STALE", "El neto vigente cambió después del repesaje.", status_code=409)
+    if session.scalar(select(ScmMovimientoInventarioKg.id).where(
+        ScmMovimientoInventarioKg.saldo_id == existence.saldo_id,
+        ScmMovimientoInventarioKg.referencia_id == manga.codigo,
+        ScmMovimientoInventarioKg.created_at > repesaje.created_at,
+    ).limit(1)) is not None:
+        raise ScmServiceError("REPESAJE_STALE", "El saldo cambió después del repesaje.", status_code=409)
+    balance = session.get(ScmSaldoInventarioKg, existence.saldo_id, with_for_update=True)
+    if balance is None:
+        raise ScmServiceError("KARDEX_EXISTENCE_NOT_FOUND", "El saldo canónico no existe.", status_code=409)
+    result = (Decimal(balance.cantidad_fisica_kg) + Decimal(delta)).quantize(QUANTUM)
+    if result < 0 or Decimal(balance.cantidad_reservada_kg) + Decimal(balance.cantidad_no_disponible_kg) > result:
+        raise ScmServiceError("KARDEX_RESERVED_CONFLICT", "El repesaje dejaría un saldo comprometido o negativo.", status_code=409)
+    movement = ScmMovimientoInventarioKg(
+        id=uuid.uuid4(), saldo_id=balance.id,
+        tipo="AJUSTE_POSITIVO" if delta > 0 else "AJUSTE_NEGATIVO",
+        cantidad_delta_kg=delta, saldo_fisico_resultante_kg=result,
+        motivo=reason, referencia_tipo="REPESAJE", referencia_id=str(repesaje.id),
+        actor_id=actor_id, operation_id=operation_id,
+        projection_sha256=_hash([manga.codigo, str(repesaje.id), str(operation_id)]),
+        peso_neto_snapshot_kg=new_net, pesada_at_snapshot=_now(),
+        fuente_tipo="KG_MESA_INVENTARIO", atributo_proceso="PROCESO",
+    )
+    session.add(movement)
+    balance.cantidad_fisica_kg, balance.version = result, balance.version + 1
+    existence.cantidad_fisica_kg = new_net
+    existence.peso_neto_snapshot_kg = new_net
+    existence.pesada_at_snapshot = _now()
+    existence.version += 1
+    unit.kg_verificados, unit.kg_verificados_at = new_net, _now()
+    unit.version += 1
+    session.flush()
+    return movement, existence
+
+
+def _reweigh(session, actor_id, data, operation_id):
+    actor = _count_actor(session, actor_id)
+    session_obj = _reweigh_session(session, actor.id, data.get("sesion_id"), lock=True)
+    raw_code = _text(data.get("codigo"), "codigo", max_length=512)
+    context = _reweigh_context(session, actor.id, session_obj, raw_code, lock=True)
+    code = context["codigo"]
+    key = _text(data.get("clave"), "clave")
+    requested_zone = _assert_zone(session, actor.id, data.get("zona"))
+    if requested_zone not in _session_zones(session_obj):
+        raise ScmServiceError("ZONE_OUT_OF_SCOPE", "La zona no pertenece al alcance de la sesión.", status_code=409)
+    capture = data.get("captura")
+    if not isinstance(capture, dict) or not capture.get("token"):
+        raise ScmServiceError("CAPTURE_REQUIRED", "El repesaje requiere una lectura capturada por la estación.", status_code=409)
+    capture_code = capture.get("codigo")
+    if capture_code and capture_code not in {raw_code, code}:
+        raise ScmServiceError("CAPTURE_IDENTITY_CONFLICT", "La lectura capturada pertenece a otra identidad.", status_code=409)
+    if capture.get("base") not in {"NT", "GS"}:
+        raise ScmServiceError("CAPTURE_INVALID", "La base de la lectura física no es válida.", status_code=422)
+    bruto = _decimal(data.get("bruto"), "bruto", positive=True)
+    tara = _decimal(data.get("tara"), "tara", non_negative=True)
+    if bruto <= tara:
+        raise ScmServiceError("INVALID_NET", "Se requiere bruto > tara >= 0.", status_code=422)
+    captured_kg = _decimal(capture.get("kg"), "captura.kg", positive=True)
+    if captured_kg != bruto:
+        raise ScmServiceError("CAPTURE_WEIGHT_CONFLICT", "El bruto no coincide con la lectura capturada.", status_code=409)
+    operation_payload = {
+        "sesion_id": str(session_obj.id), "codigo": code, "zona": requested_zone,
+        "bruto": str(bruto), "tara": str(tara), "clave": key,
+        "captura": capture,
+    }
+    op_id, replay, status = _operation(session, operation_id, "POST /inventario/repesajes", actor.id, operation_payload)
+    if replay is not None:
+        return replay, status
+    manga = _manga_by_code(session, code, lock=True, require_inventory=True)
+    if manga.unidad_fisica_id != context["unit"].id:
+        raise ScmServiceError("IDENTITY_CONFLICT", "La identidad cambió mientras se abría el repesaje.", status_code=409)
+    if manga.zona_hallazgo and manga.zona_hallazgo != requested_zone:
+        if data.get("confirmar_zona") is not True or data.get("zona_anterior") != manga.zona_hallazgo:
+            raise ScmServiceError("ZONE_CONFLICT", "La identidad figura en otra zona; confirme el hallazgo.", status_code=409, details={"zona_anterior": manga.zona_hallazgo, "zona_actual": requested_zone})
+    active = session.scalar(select(ScmMesaInventarioRepesaje).where(
+        ScmMesaInventarioRepesaje.sesion_id == session_obj.id,
+        ScmMesaInventarioRepesaje.manga_id == manga.id,
+        ScmMesaInventarioRepesaje.estado == "PENDIENTE",
+    ).order_by(ScmMesaInventarioRepesaje.created_at.desc()).with_for_update())
+    if active is not None:
+        raise ScmServiceError("REPESAJE_DUPLICATE", "La manga ya tiene un repesaje pendiente en esta sesión.", status_code=409)
+    current_existence = _active_existence(session, manga.unidad_fisica_id, lock=True)
+    current_net = current_existence.cantidad_fisica_kg if current_existence is not None else manga.neto_kg
+    if current_net is None:
+        raise ScmServiceError("IDENTITY_NOT_ELIGIBLE", "La identidad no tiene un neto vigente.", status_code=409)
+    net = (bruto - tara).quantize(QUANTUM)
+    label_id = None
+    qr_value = code
+    turno = _text(capture.get("turno"), "captura.turno", max_length=80, required=False)
+    if current_existence is not None and current_existence.manga_id is not None:
+        label = session.scalar(select(ScmEtiquetaManga).where(
+            ScmEtiquetaManga.manga_id == current_existence.manga_id,
+            ScmEtiquetaManga.tipo == "PREPESAJE",
+            ScmEtiquetaManga.estado.in_(("GENERADA", "IMPRESA")),
+        ).order_by(ScmEtiquetaManga.version.desc(), ScmEtiquetaManga.id.desc()))
+        if label is not None:
+            label_id = str(label.public_id)
+            qr_value = json.dumps({"v": 1, "label_id": label_id}, separators=(",", ":"))
+    captured_at = capture.get("captured_at")
+    try:
+        captured_at = datetime.fromisoformat(str(captured_at).replace("Z", "+00:00")) if captured_at else _now()
+    except ValueError as error:
+        raise ScmServiceError("CAPTURE_INVALID", "captured_at no es una fecha válida.", status_code=422) from error
+    reading_id = _text(capture.get("reading_id") or capture.get("token"), "reading_id", max_length=120)
+    reused_capture = session.scalar(select(ScmMesaInventarioRepesaje).where(
+        ScmMesaInventarioRepesaje.station_id == _text(capture.get("station_id") or STATION_ID, "station_id", max_length=80),
+        ScmMesaInventarioRepesaje.lectura_id == reading_id,
+    ))
+    if reused_capture is not None:
+        raise ScmServiceError("CAPTURE_REPLAY", "La lectura física ya fue usada por otro repesaje.", status_code=409)
+    manga.zona_hallazgo = requested_zone
+    # The station capture is itself the physical finding for this named
+    # session. Persist one shared reading marker so C66 and the review view
+    # see the same evidence; a later C66 scan is idempotent and cannot create
+    # a duplicate row.
+    existing_reading = session.scalar(select(ScmMesaInventarioLectura).where(
+        ScmMesaInventarioLectura.sesion_id == session_obj.id,
+        ScmMesaInventarioLectura.manga_id == manga.id,
+    ))
+    if existing_reading is None:
+        _invalidate_active_reviews(session, code)
+        session.add(ScmMesaInventarioLectura(
+            sesion_id=session_obj.id, manga_id=manga.id,
+            zona_anterior=context["zona_anterior"], estado_anterior=manga.estado,
+            neto_anterior_kg=context["neto_anterior"], zona_lectura=requested_zone,
+            zona_existente=context["zona_anterior"], movimiento_corte_at=session_obj.corte_at,
+            pesaje_corte_at=session_obj.corte_at, actor_id=actor.id,
+        ))
+    repesaje = ScmMesaInventarioRepesaje(
+        id=uuid.uuid4(), sesion_id=session_obj.id, manga_id=manga.id,
+        zona_hallazgo=requested_zone, bruto_kg=bruto, tara_kg=tara, neto_kg=net,
+        neto_anterior_kg=Decimal(current_net).quantize(QUANTUM),
+        lectura_id=reading_id,
+        station_id=_text(capture.get("station_id") or STATION_ID, "station_id", max_length=80),
+        captura_base=capture["base"], captura_kg=captured_kg, captura_at=captured_at,
+        label_id=label_id, qr_value=qr_value,
+        turno=turno,
+        pieza_snapshot=context["pieza"], color_snapshot=context["color"],
+        unidad_version=context["unit"].version,
+        existencia_id_snapshot=current_existence.id if current_existence is not None else None,
+        existencia_version=current_existence.version if current_existence is not None else None,
+        clave=key, actor_id=actor.id, operation_id=op_id,
+    )
+    session.add(repesaje)
+    session.flush()
+    delta = (net - Decimal(current_net)).quantize(QUANTUM)
+    response = {
+        "codigo": code, "sesion_id": str(session_obj.id), "repesaje_id": str(repesaje.id),
+        "bruto": _fmt(bruto), "tara": _fmt(tara), "neto": _fmt(net),
+        "neto_anterior": _fmt(current_net), "diferencia": _fmt(delta),
+    }
+    return _complete(session, op_id, response, 201)
+
+
+def repesaje_etiqueta(session, actor_id, repesaje_id):
+    """Return a stable label snapshot for station reprint/recovery."""
+    _count_actor(session, actor_id)
+    repesaje = session.get(ScmMesaInventarioRepesaje, _uuid(repesaje_id, "repesaje_id"))
+    if repesaje is None:
+        raise ScmServiceError("REPESAJE_NOT_FOUND", "El repesaje no existe.", status_code=404)
+    manga = session.get(ScmMesaInventarioManga, repesaje.manga_id)
+    if manga is None:
+        raise ScmServiceError("REPESAJE_NOT_FOUND", "La manga del repesaje no existe.", status_code=404)
+    unit = session.get(ScmUnidadFisicaKg, manga.unidad_fisica_id)
+    article = session.get(ScmArticulo, manga.articulo_id)
+    # The reweigh stores the exact production sticker snapshot.  Never resolve
+    # a newer label after an output/custody transition: reprinting must remain
+    # an immutable reproduction of the recorded observation.
+    label_id = repesaje.label_id
+    qr_value = repesaje.qr_value or manga.codigo
+    payload = {}
+    if label_id:
+        try:
+            snapshot = session.scalar(select(ScmEtiquetaManga).where(
+                ScmEtiquetaManga.public_id == uuid.UUID(label_id),
+            ))
+            payload = snapshot.payload_json if snapshot is not None and isinstance(snapshot.payload_json, dict) else {}
+        except (ValueError, TypeError):
+            payload = {}
+    turno = repesaje.turno or payload.get("turno") or payload.get("shift")
+    return {
+        "codigo": manga.codigo,
+        "pieza": repesaje.pieza_snapshot,
+        "color": repesaje.color_snapshot,
+        "bruto": _fmt(repesaje.bruto_kg),
+        "tara": _fmt(repesaje.tara_kg),
+        "neto": _fmt(repesaje.neto_kg),
+        "label_id": label_id,
+        "qr_value": qr_value,
+        "fecha": _iso(repesaje.created_at),
+        "turno": turno,
+    }
+
+
 def _fingerprint(data):
     return _hash(data)
 
@@ -1239,7 +1614,7 @@ def _review_movements(session, proposal):
         ScmMesaInventarioManga, ScmMesaInventarioManga.id == ScmMesaInventarioMovimiento.manga_id
     ).where(ScmMesaInventarioMovimiento.revision_solicitud_id == proposal.id).order_by(ScmMesaInventarioManga.codigo)
     return [
-        {"codigo": code, "delta_kg": _fmt(movement.delta_kg), "movimiento_id": str(movement.id),
+        {"codigo": code, "tipo": movement.tipo, "delta_kg": _fmt(movement.delta_kg), "movimiento_id": str(movement.id),
          "kardex_movimiento_id": str(movement.kardex_movimiento_id)}
         for movement, code in session.execute(query)
     ]
@@ -1277,6 +1652,41 @@ def _review_classification(*, marked, read, booked, unit, manga, existence, bala
     if missing_rooms:
         return "NO_HABIDA", "Falta completar el recorrido en " + ", ".join(missing_rooms) + ".", True
     return "NO_HABIDA", None, False
+
+
+def _reweigh_snapshot_stale(session, repesaje, manga, *, existence=None, unit=None, lock=False):
+    """Return whether any individual-level fact changed after capture."""
+    unit = unit or session.get(ScmUnidadFisicaKg, manga.unidad_fisica_id, with_for_update=lock)
+    existence = existence if existence is not None else _active_existence(session, manga.unidad_fisica_id, lock=lock)
+    if unit is None or existence is None:
+        return True
+    if existence.estado_calidad not in {"SIN_CONTROL", "LIBERADA"}:
+        return True
+    if repesaje.unidad_version is not None and unit.version != repesaje.unidad_version:
+        return True
+    if repesaje.existencia_id_snapshot is not None and existence.id != repesaje.existencia_id_snapshot:
+        return True
+    if repesaje.existencia_version is not None and existence.version != repesaje.existencia_version:
+        return True
+    if Decimal(existence.cantidad_fisica_kg).quantize(QUANTUM) != Decimal(repesaje.neto_anterior_kg).quantize(QUANTUM):
+        return True
+    if session.scalar(select(ScmMovimientoInventarioKg.id).where(
+        ScmMovimientoInventarioKg.saldo_id == existence.saldo_id,
+        ScmMovimientoInventarioKg.referencia_id == manga.codigo,
+        ScmMovimientoInventarioKg.created_at > repesaje.created_at,
+    ).limit(1)) is not None:
+        return True
+    if session.scalar(select(ScmReservaUnidadKg.id).where(
+        ScmReservaUnidadKg.unidad_id == unit.id,
+        or_(ScmReservaUnidadKg.created_at > repesaje.created_at,
+            ScmReservaUnidadKg.released_at > repesaje.created_at),
+    ).limit(1)) is not None:
+        return True
+    return session.scalar(select(ScmRetiroArmadoKgItem.id).join(ScmRetiroArmadoKg).where(
+        ScmRetiroArmadoKgItem.unidad_id == unit.id,
+        or_(ScmRetiroArmadoKg.created_at > repesaje.created_at,
+            ScmRetiroArmadoKg.updated_at > repesaje.created_at),
+    ).limit(1)) is not None
 
 
 def _revision_evidence(session, count, *, lock=False):
@@ -1338,6 +1748,18 @@ def _revision_evidence(session, count, *, lock=False):
                    ScmMesaInventarioPesaje.created_at.desc(),
                    ScmMesaInventarioPesaje.id.desc())):
             mesa_measurements.setdefault(measurement.manga_id, measurement)
+    repesajes_by_manga = {}
+    if mesa_ids:
+        for repesaje in session.scalars(select(ScmMesaInventarioRepesaje).where(
+            ScmMesaInventarioRepesaje.sesion_id == count.id,
+            ScmMesaInventarioRepesaje.manga_id.in_(mesa_ids),
+            ScmMesaInventarioRepesaje.estado != "ANULADO",
+        ).order_by(
+            ScmMesaInventarioRepesaje.manga_id,
+            ScmMesaInventarioRepesaje.created_at.desc(),
+            ScmMesaInventarioRepesaje.id.desc(),
+        )):
+            repesajes_by_manga.setdefault(repesaje.manga_id, repesaje)
     production_measurements = {}
     production_by_public_id = {}
     production_corrections = {}
@@ -1461,9 +1883,38 @@ def _revision_evidence(session, count, *, lock=False):
                "estado": state, "bruto_kg": _fmt(gross), "neto_kg": _fmt(net),
                "fuente_medicion": measurement_source, "medicion_id": measurement_id,
                "aprobable": state == "NO_HABIDA" and not blocking,
-               "bloquea_sesion": blocking, "motivo_bloqueo": explanation}
+               "bloquea_sesion": blocking, "motivo_bloqueo": explanation,
+               "neto_anterior_kg": None, "neto_repesado_kg": None,
+               "diferencia_repesaje_kg": None, "bruto_repesado_kg": None}
+        repesaje = repesajes_by_manga.get(manga.id) if manga else None
+        if repesaje is not None:
+            old_net = Decimal(repesaje.neto_anterior_kg).quantize(QUANTUM)
+            reweighed_net = Decimal(repesaje.neto_kg).quantize(QUANTUM)
+            delta = (reweighed_net - old_net).quantize(QUANTUM)
+            stale = (
+                _reweigh_snapshot_stale(session, repesaje, manga, existence=existence, unit=unit, lock=lock)
+                or existence is None
+                or Decimal(existence.cantidad_fisica_kg).quantize(QUANTUM) != old_net
+                or code in movements
+                or (unit is not None and unit.id in reserved)
+                or (unit is not None and unit.id in custody)
+            )
+            row.update(
+                neto_anterior_kg=_fmt(old_net),
+                neto_repesado_kg=_fmt(reweighed_net),
+                diferencia_repesaje_kg=_fmt(delta),
+                bruto_repesado_kg=_fmt(repesaje.bruto_kg),
+                estado="REPESADA" if repesaje.estado == "PENDIENTE" else "AJUSTADA",
+                neto_kg=_fmt(old_net),
+                bruto_kg=_fmt(repesaje.bruto_kg),
+                fuente_medicion="REPESAJE_MESA",
+                medicion_id=str(repesaje.id),
+                aprobable=repesaje.estado == "PENDIENTE" and delta != 0 and not stale,
+                bloquea_sesion=stale,
+                motivo_bloqueo=("El saldo o la custodia cambió después del repesaje." if stale else None),
+            )
         rows.append(row)
-        if row["aprobable"]:
+        if row["aprobable"] and repesaje is None:
             proposed_by_balance.setdefault(balance.id, []).append(row)
     for balance_id, items in proposed_by_balance.items():
         balance = balances[balance_id]
@@ -1472,7 +1923,7 @@ def _revision_evidence(session, count, *, lock=False):
             for item in items:
                 item.update(aprobable=False, bloquea_sesion=True, motivo_bloqueo="El saldo libre de la pieza y color no alcanza para el ajuste completo.")
     summary = _review_summary(count, proposal)
-    summary.update(encontradas=sum(row["estado"] == "ENCONTRADA" for row in rows), no_habidas=len(marked),
+    summary.update(encontradas=sum(row["estado"] in {"ENCONTRADA", "REPESADA", "AJUSTADA"} for row in rows), no_habidas=len(marked),
                    no_habidas_corte=len(marked), no_habidas_vigentes=sum(row["estado"] == "NO_HABIDA" for row in rows))
     return summary, rows, _fingerprint({"sesion": str(count.id), "mangas": rows})
 
@@ -1564,9 +2015,9 @@ def vista_revision_sesion(session, actor_id, session_id):
         adjusted = {movement["codigo"] for movement in movements}
         for row in rows:
             if row["codigo"] in adjusted:
-                row.update(estado="AJUSTADA", aprobable=False, motivo_bloqueo="Descuento registrado al aprobar esta sesión.")
+                row.update(estado="AJUSTADA", aprobable=False, motivo_bloqueo="Ajuste de peso registrado al aprobar esta sesión.")
         summary = _review_summary(count, proposal)
-        summary.update(encontradas=sum(row["estado"] == "ENCONTRADA" for row in rows), no_habidas_vigentes=0)
+        summary.update(encontradas=sum(row["estado"] in {"ENCONTRADA", "REPESADA", "AJUSTADA"} for row in rows), no_habidas_vigentes=0)
         fingerprint = proposal.evidence_fingerprint
     else:
         summary, rows, fingerprint = _revision_evidence(session, count)
@@ -1671,6 +2122,40 @@ def _approve_revision(session, actor_id, session_id, data, operation_id):
     movements = []
     for code in sorted(approvable):
         manga = _manga_by_code(session, code, lock=True, require_inventory=True)
+        repesaje = session.scalar(select(ScmMesaInventarioRepesaje).where(
+            ScmMesaInventarioRepesaje.sesion_id == obj.id,
+            ScmMesaInventarioRepesaje.manga_id == manga.id,
+            ScmMesaInventarioRepesaje.estado == "PENDIENTE",
+        ).order_by(ScmMesaInventarioRepesaje.created_at.desc()).with_for_update())
+        if repesaje is not None:
+            # A direct station reweigh is evidence in its own right; it is
+            # not a no-habida mark and must never be routed through the
+            # identity-removing negative projector.
+            delta = (Decimal(repesaje.neto_kg) - Decimal(repesaje.neto_anterior_kg)).quantize(QUANTUM)
+            if delta == 0:
+                raise ScmServiceError("REVISION_SCOPE_CHANGED", "El repesaje sin diferencia no es ajustable.", status_code=409)
+            child_operation_id = _revision_child_operation(session, op_id, actor.id, code)
+            canonical, _ = _project_kardex_reweigh_delta(
+                session, actor_id=actor.id, operation_id=child_operation_id,
+                repesaje=repesaje, manga=manga, delta=delta,
+                new_net=Decimal(repesaje.neto_kg), reason=movement_reason,
+            )
+            movement = ScmMesaInventarioMovimiento(
+                id=uuid.uuid4(), manga_id=manga.id, tipo="AJUSTE_REPESAJE",
+                delta_kg=delta, motivo=movement_reason,
+                clave=f"{request_obj.id}:{code}:repesaje",
+                actor_id=actor.id, kardex_movimiento_id=canonical.id,
+                revision_solicitud_id=request_obj.id,
+            )
+            session.add(movement)
+            repesaje.estado, repesaje.aprobada_por_id, repesaje.aprobada_at = "APROBADO", actor.id, _now()
+            movements.append({
+                "codigo": code, "tipo": "AJUSTE_REPESAJE",
+                "delta_kg": _fmt(delta), "neto_anterior_kg": _fmt(repesaje.neto_anterior_kg),
+                "neto_repesado_kg": _fmt(repesaje.neto_kg),
+                "movimiento_id": str(movement.id), "kardex_movimiento_id": str(canonical.id),
+            })
+            continue
         if _session_no_habida(session, obj, manga.id) is None:
             raise ScmServiceError("REVISION_STALE", "La evidencia de la manga cambió durante la aprobación.", status_code=409)
         existence, balance = _canonical_inventory_snapshot(session, manga, lock=True)
@@ -1686,6 +2171,18 @@ def _approve_revision(session, actor_id, session_id, data, operation_id):
         session.add(movement)
         manga.estado, manga.baja_motivo, manga.baja_movimiento_id = "BAJA_COMPROBADA", "FALTANTE", movement.id
         movements.append({"codigo": code, "delta_kg": _fmt(movement.delta_kg), "movimiento_id": str(movement.id), "kardex_movimiento_id": str(canonical.id)})
+    # A zero-delta repesaje is valid evidence but intentionally absent from
+    # ``codigos`` and creates no Kardex movement. Seal it as approved so a
+    # successful review cannot leave a pending observation behind.
+    for repesaje in session.scalars(select(ScmMesaInventarioRepesaje).where(
+        ScmMesaInventarioRepesaje.sesion_id == obj.id,
+        ScmMesaInventarioRepesaje.estado == "PENDIENTE",
+    ).with_for_update()).all():
+        if Decimal(repesaje.neto_kg).quantize(QUANTUM) == Decimal(repesaje.neto_anterior_kg).quantize(QUANTUM):
+            zero_manga = session.get(ScmMesaInventarioManga, repesaje.manga_id, with_for_update=True)
+            if _reweigh_snapshot_stale(session, repesaje, zero_manga, lock=True):
+                raise ScmServiceError("REPESAJE_STALE", "El repesaje sin diferencia quedó obsoleto.", status_code=409)
+            repesaje.estado, repesaje.aprobada_por_id, repesaje.aprobada_at = "APROBADO", actor.id, _now()
     approved_at = _now()
     comprobante = f"REV-{str(request_obj.id)[:8].upper()}"
     request_obj.estado, request_obj.aprobada_por_id, request_obj.aprobada_at = "APROBADA", actor.id, approved_at
@@ -2471,6 +2968,14 @@ def dispatch(session, actor_id, method, path, data=None, operation_id=None):
     if parts and parts[0] == "inventario":
         parts = parts[1:]
     try:
+        # Candidate resolution is intentionally a read-only lookup: do not
+        # acquire the productive KG lock or create a Mesa shadow here.
+        if method == "POST" and parts == ["repesaje-candidato"]:
+            return candidato_repesaje(session, actor_id, data)
+        if method == "GET" and parts == ["sesiones-repesaje"]:
+            return vista_sesiones_repesaje(session, actor_id)
+        if method == "GET" and len(parts) == 3 and parts[0] == "repesajes" and parts[2] == "etiqueta":
+            return repesaje_etiqueta(session, actor_id, parts[1])
         if method != "GET":
             # Serialize the pilot's productive writes with the same KG lock as
             # the canonical ledger.  This covers sessions/readings as well as
@@ -2491,6 +2996,8 @@ def dispatch(session, actor_id, method, path, data=None, operation_id=None):
             return _old_unit(session, actor_id, data, operation_id or uuid.uuid4())
         if method == "POST" and parts == ["pesajes"]:
             return _weigh(session, actor_id, data, operation_id or uuid.uuid4())
+        if method == "POST" and parts == ["repesajes"]:
+            return _reweigh(session, actor_id, data, operation_id or uuid.uuid4())
         if method == "POST" and parts == ["revision"]:
             return _review(session, actor_id, data, operation_id or uuid.uuid4())
         if method == "GET" and len(parts) == 2 and parts[0] == "revision" and parts[1] == "sesiones":
@@ -2514,5 +3021,7 @@ def dispatch(session, actor_id, method, path, data=None, operation_id=None):
 
 __all__ = [
     "dispatch", "label", "vista_state", "vista_state_conteo",
-    "vista_state_revision", "vista_revision_sesiones", "vista_revision_sesion", "ZONES", "STATION_ID",
+    "vista_state_revision", "vista_revision_sesiones", "vista_revision_sesion",
+    "vista_sesiones_repesaje", "candidato_repesaje", "repesaje_etiqueta",
+    "ZONES", "STATION_ID",
 ]
