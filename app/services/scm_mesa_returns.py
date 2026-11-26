@@ -40,6 +40,7 @@ from app.models.scm_mesa_returns import (
 from app.models.producto import PiezaColor
 from app.models.scm_ot import ScmEtiquetaManga, ScmManga
 from app.models.estacion_pesaje import EstacionPesaje
+from app.services.scm_warehouse_scope_service import assert_location_scope
 from app.services.scm_mesa_zones import ZONE_NAMES
 from app.services.scm_service_support import (
     ScmServiceError,
@@ -49,19 +50,9 @@ from app.services.scm_service_support import (
 from app.services.scm_mesa_label_service import compact_qr_public_id, compact_qr_value, unit_qr_value
 
 
-ZONE_NAMES = {
-    "Z-ALMACEN-PIEZAS": "Almacén de piezas general",
-    "Z-ALMACEN-ARMADO-3P": "Almacén de armado – 2.º piso",
-    "Z-ALMACEN-LLANTAS-3P": "Almacén de llantas – 2.º piso",
-    "Z-ALMACEN-ARMADO-4P": "Almacén de armado – 3.er piso",
-}
-
 
 def _zone_payload(zone):
     return {"zona": ZONE_NAMES.get(zone, zone), "zona_id": zone}
-
-
-from app.services.scm_warehouse_scope_service import assert_location_scope
 
 
 QUANTUM = Decimal("0.001")
