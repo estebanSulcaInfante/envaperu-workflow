@@ -1009,6 +1009,17 @@ def _manga_payload(manga, qr_value=None):
     return payload
 
 
+def _pending_projection(session, rows=None):
+    """Build the exact ``estado.pendientes`` projection without full state."""
+    if rows is None:
+        rows = session.scalars(select(ScmMesaInventarioManga).where(
+            ScmMesaInventarioManga.estado.in_(("PENDIENTE_PESAJE", "PESADA_PENDIENTE_CONFIRMACION")),
+        ).order_by(ScmMesaInventarioManga.codigo)).all()
+    rows = list(rows)
+    qr_by_unit = unit_qr_values(session, [item.unidad_fisica_id for item in rows if item.unidad_fisica_id])
+    return [_manga_payload(item, qr_by_unit.get(item.unidad_fisica_id)) for item in rows]
+
+
 def _fmt(value):
     return format(Decimal(value), ".3f") if value is not None else None
 
@@ -1527,7 +1538,8 @@ def _state(session):
                 ),
             })
         sessions.append(projected)
-    pending = [item for item in mangas if item["estado"] in ("PENDIENTE_PESAJE", "PESADA_PENDIENTE_CONFIRMACION")]
+    pending_rows = [item for item in mangas_rows if item.estado in ("PENDIENTE_PESAJE", "PESADA_PENDIENTE_CONFIRMACION")]
+    pending = _pending_projection(session, pending_rows)
     movement_rows = session.execute(select(
         ScmMesaInventarioMovimiento,
         ScmMesaInventarioManga.codigo,
@@ -2236,6 +2248,12 @@ def vista_state(session, actor_id):
     """Return the Mesa contract for a server-resolved actor."""
     _count_actor(session, actor_id)
     return _state(session)
+
+
+def vista_state_pendientes(session, actor_id):
+    """Return only the pending projection for the station alert badge."""
+    _count_actor(session, actor_id)
+    return {"pendientes": _pending_projection(session)}
 
 
 def vista_state_revision(session, actor_id):

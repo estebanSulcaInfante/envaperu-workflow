@@ -50,6 +50,11 @@ def mesa_operation(operation):
         if path == "/state":
             return jsonify(returns.vista_state(db.session, g.mesa_actor_id))
         if path == "/inventario/estado":
+            vista = request.args.get("vista")
+            if vista == "pendientes":
+                return jsonify(inventory.vista_state_pendientes(db.session, g.mesa_actor_id))
+            if vista is not None:
+                raise ScmServiceError("INVALID_VIEW", "La vista solicitada no existe.", status_code=400)
             return jsonify(inventory.vista_state(db.session, g.mesa_actor_id))
         if path == "/inventario/sesiones-repesaje":
             return jsonify(inventory.vista_sesiones_repesaje(db.session, g.mesa_actor_id))
