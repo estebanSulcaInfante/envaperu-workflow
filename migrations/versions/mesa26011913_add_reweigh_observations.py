@@ -1,15 +1,15 @@
 """Persist central station-2 reweigh observations.
 
-Revision ID: mesa26011908
-Revises: mesa26011907
+Revision ID: mesa26011913
+Revises: mesa26011912
 """
 
 from alembic import op
 import sqlalchemy as sa
 
 
-revision = "mesa26011908"
-down_revision = "mesa26011907"
+revision = "mesa26011913"
+down_revision = "mesa26011912"
 branch_labels = None
 depends_on = None
 

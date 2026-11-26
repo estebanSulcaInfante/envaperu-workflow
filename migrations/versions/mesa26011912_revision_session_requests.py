@@ -1,15 +1,15 @@
 """Persist named-count revision requests and their approved movements.
 
-Revision ID: mesa26011907
-Revises: mesa26011906
+Revision ID: mesa26011912
+Revises: mesa26011911
 """
 
 from alembic import op
 import sqlalchemy as sa
 
 
-revision = "mesa26011907"
-down_revision = "mesa26011906"
+revision = "mesa26011912"
+down_revision = "mesa26011911"
 branch_labels = None
 depends_on = None
 
