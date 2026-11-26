@@ -983,7 +983,25 @@ def _project_kardex_negative(session, *, actor_id, operation_id, manga, net, rea
     return movement, existence
 
 
-def _manga_payload(manga, qr_value=None):
+def _reappeared_manga_ids(session, rows):
+    """Batch the documented FALTANTE reappearance check for projections."""
+    candidates = {
+        item.baja_movimiento_id
+        for item in rows
+        if item.estado == "PENDIENTE_PESAJE"
+        and item.baja_motivo == "FALTANTE"
+        and item.baja_movimiento_id is not None
+    }
+    if not candidates:
+        return set()
+    return set(session.scalars(select(ScmMesaInventarioMovimiento.manga_id).where(
+        ScmMesaInventarioMovimiento.id.in_(candidates),
+        ScmMesaInventarioMovimiento.tipo == "AJUSTE_FALTANTE",
+        ScmMesaInventarioMovimiento.delta_kg < 0,
+    )).all())
+
+
+def _manga_payload(manga, qr_value=None, *, reaparecida=False):
     article = manga.articulo
     payload = {
         "codigo": manga.codigo,
@@ -1000,6 +1018,7 @@ def _manga_payload(manga, qr_value=None):
         "bruto": _fmt(manga.bruto_kg),
         "tara": _fmt(manga.tara_kg),
         "neto": _fmt(manga.neto_kg),
+        "reaparecida": bool(reaparecida),
     }
     payload["aliases"] = [manga.codigo]
     if qr_value is not None:
@@ -1012,12 +1031,19 @@ def _manga_payload(manga, qr_value=None):
 def _pending_projection(session, rows=None):
     """Build the exact ``estado.pendientes`` projection without full state."""
     if rows is None:
-        rows = session.scalars(select(ScmMesaInventarioManga).where(
+        article_load = selectinload(ScmMesaInventarioManga.articulo).options(
+            selectinload(ScmArticulo.pieza_color).selectinload(ScmArticuloPiezaColor.pieza_color).selectinload(PiezaColor.color_produccion_rel),
+            selectinload(ScmArticulo.pieza_color).selectinload(ScmArticuloPiezaColor.pieza_color).selectinload(PiezaColor.pieza_rel),
+        )
+        rows = session.scalars(select(ScmMesaInventarioManga).options(
+            selectinload(ScmMesaInventarioManga.unidad_fisica), article_load,
+        ).where(
             ScmMesaInventarioManga.estado.in_(("PENDIENTE_PESAJE", "PESADA_PENDIENTE_CONFIRMACION")),
         ).order_by(ScmMesaInventarioManga.codigo)).all()
     rows = list(rows)
     qr_by_unit = unit_qr_values(session, [item.unidad_fisica_id for item in rows if item.unidad_fisica_id])
-    return [_manga_payload(item, qr_by_unit.get(item.unidad_fisica_id)) for item in rows]
+    reappeared = _reappeared_manga_ids(session, rows)
+    return [_manga_payload(item, qr_by_unit.get(item.unidad_fisica_id), reaparecida=item.id in reappeared) for item in rows]
 
 
 def _fmt(value):
@@ -1513,9 +1539,16 @@ def _state(session):
             "nombre_color": article.nombre,
             "color": _article_color(article),
         })
-    mangas_rows = session.scalars(select(ScmMesaInventarioManga).order_by(ScmMesaInventarioManga.codigo)).all()
+    article_load = selectinload(ScmMesaInventarioManga.articulo).options(
+        selectinload(ScmArticulo.pieza_color).selectinload(ScmArticuloPiezaColor.pieza_color).selectinload(PiezaColor.color_produccion_rel),
+        selectinload(ScmArticulo.pieza_color).selectinload(ScmArticuloPiezaColor.pieza_color).selectinload(PiezaColor.pieza_rel),
+    )
+    mangas_rows = session.scalars(select(ScmMesaInventarioManga).options(
+        selectinload(ScmMesaInventarioManga.unidad_fisica), article_load,
+    ).order_by(ScmMesaInventarioManga.codigo)).all()
     qr_by_unit = unit_qr_values(session, [item.unidad_fisica_id for item in mangas_rows if item.unidad_fisica_id])
-    mangas = [_manga_payload(item, qr_by_unit.get(item.unidad_fisica_id)) for item in mangas_rows]
+    reappeared = _reappeared_manga_ids(session, mangas_rows)
+    mangas = [_manga_payload(item, qr_by_unit.get(item.unidad_fisica_id), reaparecida=item.id in reappeared) for item in mangas_rows]
     sessions = []
     for item in session.scalars(select(ScmMesaInventarioSesion).order_by(ScmMesaInventarioSesion.created_at)).all():
         named = _is_named_session(item)

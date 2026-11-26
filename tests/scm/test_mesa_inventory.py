@@ -257,6 +257,8 @@ def test_faltante_and_reappearance_project_one_negative_and_one_new_positive(app
     with app.app_context():
         old, _ = _call(actor_id, "POST", "/antiguas", {"articulo": article_id, "zona": "Z-ALMACEN-PIEZAS", "clave": "old-2"})
         code = old["codigo"]
+        initial = next(item for item in vista_state(db.session, actor_id)["mangas"] if item["codigo"] == code)
+        assert initial["reaparecida"] is False
         session, _ = _call(actor_id, "POST", "/sesiones", {"zona": "Z-ALMACEN-PIEZAS", "clave": "session-2"})
         _call(actor_id, "POST", f"/sesiones/{session['id']}/lecturas", {"codigo": code})
         _call(actor_id, "POST", "/pesajes", {"codigo": code, "bruto": "5.000", "tara": "1.000", "captura": _capture(code, 5), "clave": "weight-2"})
@@ -298,6 +300,9 @@ def test_faltante_and_reappearance_project_one_negative_and_one_new_positive(app
         # canonical unit or duplicate the positive adjustment.
         session, _ = _call(actor_id, "POST", "/sesiones", {"zona": "Z-ALMACEN-PIEZAS", "clave": "session-3"})
         _call(actor_id, "POST", f"/sesiones/{session['id']}/lecturas", {"codigo": code})
+        reappeared = next(item for item in vista_state(db.session, actor_id)["mangas"] if item["codigo"] == code)
+        assert reappeared["estado"] == "PENDIENTE_PESAJE"
+        assert reappeared["reaparecida"] is True
         with pytest.raises(ScmServiceError) as error:
             _call(actor_id, "POST", "/confirmaciones", {"codigo": code, "motivo": "Sin pesaje", "clave": "confirm-unweighed"})
         assert error.value.code == "WEIGHT_REQUIRED"
