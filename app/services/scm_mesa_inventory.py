@@ -2044,12 +2044,16 @@ def vista_revision_sesion(session, actor_id, session_id):
             row.setdefault("bruto_kg", None)
             row.setdefault("fuente_medicion", None)
             row.setdefault("medicion_id", None)
-        adjusted = {movement["codigo"] for movement in movements}
+        movement_types = {movement["codigo"]: movement["tipo"] for movement in movements}
+        found = sum(row["estado"] in {"ENCONTRADA", "REPESADA"} for row in rows)
         for row in rows:
-            if row["codigo"] in adjusted:
-                row.update(estado="AJUSTADA", aprobable=False, motivo_bloqueo="Ajuste de peso registrado al aprobar esta sesión.")
+            movement_type = movement_types.get(row["codigo"])
+            if movement_type:
+                explanation = ("Diferencia de repesaje aplicada." if movement_type == "AJUSTE_REPESAJE"
+                               else "Baja por faltante registrada.")
+                row.update(estado="AJUSTADA", aprobable=False, motivo_bloqueo=explanation)
         summary = _review_summary(count, proposal)
-        summary.update(encontradas=sum(row["estado"] in {"ENCONTRADA", "REPESADA", "AJUSTADA"} for row in rows), no_habidas_vigentes=0)
+        summary.update(encontradas=found, no_habidas_vigentes=0)
         fingerprint = proposal.evidence_fingerprint
     else:
         summary, rows, fingerprint = _revision_evidence(session, count)

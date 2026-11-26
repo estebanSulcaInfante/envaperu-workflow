@@ -814,6 +814,30 @@ def test_reweigh_delta_is_approved_once_without_overwriting_production(app, revi
         assert next_candidate["neto"] == new_net
 
 
+def test_review_preserves_found_and_missing_when_approving_a_reweigh_and_a_loss(app, review_actors, monkeypatch):
+    requester, approver = review_actors
+    monkeypatch.setenv("SCM_MESA_MOVIMIENTOS_HABILITADOS", "1")
+    with app.app_context():
+        _enable_piece_scope(requester)
+        session_id, reweighed = _prepare_reweigh_session(requester)
+        _record_reweigh(requester, session_id, net="11.000")
+        missing = "CENTRAL-TAPA-AZUL"
+        call(requester, "POST", f"/sesiones/{session_id}/cerrar", {
+            "marcar_no_habidas": True, "no_habidas": [missing], "cobertura": True,
+        })
+        _coverage_closes(requester, ["Tapa"], [OTHER_ZONE, "Z-ALMACEN-LLANTAS-3P", "Z-ALMACEN-ARMADO-4P"], prefix="mixed-weigh")
+        detail = vista_revision_sesion(db.session, approver, session_id)
+        call(approver, "POST", f"/revision/sesiones/{session_id}/aprobar", {
+            "version_revision": detail["version_revision"], "codigos": [missing, reweighed.codigo],
+        })
+        receipt = vista_revision_sesion(db.session, approver, session_id)
+        assert receipt["sesion"]["encontradas"] == 1
+        assert receipt["sesion"]["no_habidas"] == 1
+        explanations = {row["codigo"]: row["motivo_bloqueo"] for row in receipt["mangas"]}
+        assert "repesaje" in explanations[reweighed.codigo]
+        assert "faltante" in explanations[missing]
+
+
 def test_reweigh_duplicate_and_stale_are_blocked(app, review_actors, monkeypatch):
     requester, approver = review_actors
     monkeypatch.setenv("SCM_MESA_MOVIMIENTOS_HABILITADOS", "1")
