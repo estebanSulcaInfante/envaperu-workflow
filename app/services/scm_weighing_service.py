@@ -1,6 +1,7 @@
 """TS-010D core: connected weighing of a simple SCM manga."""
 
 import json
+import re
 import uuid
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
@@ -48,6 +49,7 @@ from app.services.scm_ot_service import (
     _event,
     _json_hash,
     _latest_manga_segment,
+    _label_resources,
     _close_work_assignment,
     _reserve_operation,
     _recompute_parent_state,
@@ -801,6 +803,19 @@ def resolve_manga_label(session, *, label_id):
             },
         )
     return _resolve_payload(label)
+
+
+def resolve_manga_label_by_code(session, *, code):
+    """A Code128 identifies the sleeve. Versioned QR scans keep their own UUID."""
+    if len(code) <= 80 and re.fullmatch(r"[A-Z0-9]+-OT[0-9]+-M[0-9]+", code):
+        manga = session.scalar(select(ScmManga).where(ScmManga.codigo == code))
+        if manga is not None:
+            label = _current_label(manga, "PREPESAJE")
+            if label is not None:
+                return resolve_manga_label(session, label_id=label.public_id)
+    raise ScmServiceError(
+        "LABEL_NOT_FOUND", "No se encontró una preetiqueta vigente para esa manga.", status_code=404
+    )
 
 
 def _historical_manga_web_ficha(session, code):
@@ -1728,7 +1743,7 @@ def _control_label_payload(manga, control, label_id, version):
         "document_type": "CONTROL_PESO",
         "template": {
             "version": (
-                "CONTROL_PESO_TSPL_2"
+                "CONTROL_PESO_TSPL_3"
                 if is_weight_progress else "CONTROL_PESO_TSPL_1"
             ),
             "dpi": 203,
@@ -1741,6 +1756,7 @@ def _control_label_payload(manga, control, label_id, version):
         },
         "generated_at": utc_now().isoformat(),
         "fecha_ot": current_ot.fecha.isoformat(),
+        **_label_resources(current_ot),
         "maquinista": worker.nombre_completo if worker else None,
         "codigo_manga": manga.codigo,
         "pieza_color": _piece_color_label(manga),
@@ -1842,7 +1858,7 @@ def _post_label_payload(manga, weighing, label_id, version):
     payload = {
         "document_type": "POSTPESAJE",
         "template": {
-            "version": "POSTPESAJE_TSPL_5",
+            "version": "POSTPESAJE_TSPL_6",
             "dpi": 203,
             "sheet_width_mm": 109,
             "sheet_height_mm": 50,
@@ -1853,6 +1869,7 @@ def _post_label_payload(manga, weighing, label_id, version):
         },
         "generated_at": utc_now().isoformat(),
         "fecha_ot": closing_ot.fecha.isoformat(),
+        **_label_resources(closing_ot),
         "ot_cierre": closing_ot.codigo_ot,
         "maquinista": worker.nombre_completo if worker else None,
         "trabajo_color": (

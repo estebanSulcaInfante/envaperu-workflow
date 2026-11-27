@@ -55,6 +55,7 @@ from app.services.scm_weighing_service import (
     get_label_print_payload,
     get_operation_result,
     resolve_manga_label,
+    resolve_manga_label_by_code,
     register_manga_weighing_control,
 )
 
@@ -492,6 +493,15 @@ def _integration_error(exc):
 def manga_label_resolve(label_id):
     try:
         return jsonify(resolve_manga_label(db.session, label_id=label_id))
+    except ScmServiceError as exc:
+        return _integration_error(exc)
+
+
+@integration_station_bp.get("/manga-labels/by-code/<string:code>/resolve")
+@require_station_auth
+def manga_label_resolve_by_code(code):
+    try:
+        return jsonify(resolve_manga_label_by_code(db.session, code=code))
     except ScmServiceError as exc:
         return _integration_error(exc)
 

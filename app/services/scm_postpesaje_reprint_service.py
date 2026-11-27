@@ -166,7 +166,7 @@ def _source(session, source_label_id, source_pesaje_id=None):
     template = payload.get("template") if isinstance(payload.get("template"), dict) else {}
     if payload.get("document_type") != "POSTPESAJE":
         raise ScmServiceError("SOURCE_PAYLOAD_INVALID", "La etiqueta fuente no es un documento POSTPESAJE.", status_code=409)
-    if template.get("version") != "POSTPESAJE_TSPL_5" or "qr" in payload:
+    if template.get("version") not in {"POSTPESAJE_TSPL_5", "POSTPESAJE_TSPL_6"} or "qr" in payload:
         raise ScmServiceError("SOURCE_PAYLOAD_INVALID", "La etiqueta fuente no cumple el contrato POSTPESAJE vigente.", status_code=409)
     if not label.payload_hash or label.payload_hash != _hash(payload):
         raise ScmServiceError("SOURCE_PAYLOAD_HASH_INVALID", "El hash de la etiqueta fuente no coincide con su payload.", status_code=409)

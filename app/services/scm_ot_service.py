@@ -6338,6 +6338,24 @@ def approve_extra_manga(
         raise
 
 
+def _label_resources(ot):
+    resource_ot = (
+        ot.ot_fabricacion_contexto
+        if ot.tipo_ot == "ENSAMBLE" and ot.ot_fabricacion_contexto is not None
+        else ot
+    )
+    machine = resource_ot.maquina
+    return {
+        "maquina": (
+            resource_ot.maquina_nombre_snapshot
+            or (machine.nombre if machine else None)
+            or resource_ot.maquina_codigo_snapshot
+            or (machine.codigo if machine else None)
+        ),
+        "turno": ot.turno or resource_ot.turno,
+    }
+
+
 def _label_payload(manga, label_id, version):
     work = manga.trabajo
     canonical = work is not None or manga.ot.orden_operacion_id is not None
@@ -6349,22 +6367,9 @@ def _label_payload(manga, label_id, version):
         if canonical
         else manga.ot.orden_id
     )
-    template_version = "PREPESAJE_TSPL_5"
+    template_version = "PREPESAJE_TSPL_6"
     personal = manga.asignacion_personal_trabajo
     worker = personal.trabajador if personal is not None else manga.maquinista_previsto
-    resource_ot = (
-        manga.ot.ot_fabricacion_contexto
-        if manga.ot.tipo_ot == "ENSAMBLE"
-        and manga.ot.ot_fabricacion_contexto is not None
-        else manga.ot
-    )
-    machine = resource_ot.maquina
-    machine_name = (
-        resource_ot.maquina_nombre_snapshot
-        or (machine.nombre if machine is not None else None)
-        or resource_ot.maquina_codigo_snapshot
-        or (machine.codigo if machine is not None else None)
-    )
     estimated_kg = (
         Decimal(manga.cantidad_planificada_un)
         * Decimal(manga.peso_unitario_snapshot_g)
@@ -6399,22 +6404,20 @@ def _label_payload(manga, label_id, version):
     return {
         "template": {
             "version": template_version,
-            "qr_contract": "LABEL_REF_V1",
+            "barcode_contract": "MANGA_CODE128",
+            "qr_required": False,
             "dpi": 203,
             "sheet_width_mm": 109,
             "sheet_height_mm": 50,
             "gap_mm": 3,
             "sticker_width_mm": 50,
             "columns_x_dots": [24, 464],
-            "qr_module_dots": 4,
-            "qr_reference": "STICKER_PESAJE_LEGACY",
         },
         "generated_at": utc_now().isoformat(),
         "fecha_ot": manga.ot.fecha.isoformat(),
         "maquinista": worker.nombre_completo if worker else None,
         "operador": worker.nombre_completo if worker else None,
-        "maquina": machine_name,
-        "turno": manga.ot.turno or resource_ot.turno,
+        **_label_resources(manga.ot),
         "ot": {
             "id": str(manga.ot.public_id),
             "codigo": manga.ot.codigo_ot,
@@ -6808,7 +6811,10 @@ def replace_prelabel(
         job = ScmTrabajoImpresionManga(
             payload_hash=_json_hash([new_payload]),
             solicitado_por_id=actor.id,
-            plantilla_version=old.plantilla_version,
+            plantilla_version=(
+                new_payload["template"]["version"] if old.tipo == "PREPESAJE"
+                else old.plantilla_version
+            ),
         )
         session.add(job)
         session.flush()
@@ -6818,7 +6824,7 @@ def replace_prelabel(
             trabajo_impresion_id=job.public_id,
             tipo=old.tipo,
             version=version,
-            plantilla_version=old.plantilla_version,
+            plantilla_version=job.plantilla_version,
             payload_json=new_payload,
             payload_hash=_json_hash(new_payload),
         )

@@ -351,6 +351,7 @@ from app.services.scm_weighing_service import (
     request_weighing_correction,
     register_manga_weighing_control,
     resolve_manga_label,
+    resolve_manga_label_by_code,
 )
 from app.services.scm_warehouse_service import (
     _reserve_operation as _reserve_warehouse_operation,
@@ -807,6 +808,7 @@ def test_tablero_ot_filtrado_expone_trabajo_asignacion_vigente_y_mangas(
 
 
 def test_of_corrida_ot_mangas_y_etiqueta_usen_identidad_canonica(app):
+    from app.services.station_auth import hash_station_token
     with app.app_context():
         creator, _approver, order, run, output = (
             _seed_fabrication_order()
@@ -859,9 +861,9 @@ def test_of_corrida_ot_mangas_y_etiqueta_usen_identidad_canonica(app):
             data={},
         )
         payload = labels["labels"][0]["payload"]
-        assert labels["template"]["version"] == "PREPESAJE_TSPL_5"
-        assert labels["template"]["qr_contract"] == "LABEL_REF_V1"
-        assert payload["template"]["qr_contract"] == "LABEL_REF_V1"
+        assert labels["template"]["version"] == "PREPESAJE_TSPL_6"
+        assert labels["template"]["barcode_contract"] == "MANGA_CODE128"
+        assert payload["template"]["qr_required"] is False
         assert payload["pieza"] == "Asa piloto"
         assert payload["maquina"] == "Maquina 1"
         assert payload["turno"] == "DIA"
@@ -877,7 +879,7 @@ def test_of_corrida_ot_mangas_y_etiqueta_usen_identidad_canonica(app):
             codigo="PESAJE-OF-01",
             nombre="Balanza OF",
             ubicacion="Piloto",
-            token_hash="d" * 64,
+            token_hash=hash_station_token("token-solo-prueba"),
         ))
         db.session.commit()
         acknowledge_station_print_job(
@@ -903,6 +905,16 @@ def test_of_corrida_ot_mangas_y_etiqueta_usen_identidad_canonica(app):
             label_id=UUID(labels["labels"][0]["public_id"]),
         )
         assert resolved["manga"]["of_ot"] == "OF-000900 - OT-000001"
+        assert resolve_manga_label_by_code(db.session, code=ot["mangas"][0]["codigo"]) == resolved
+        route = f"/api/integration/v1/manga-labels/by-code/{ot['mangas'][0]['codigo']}/resolve"
+        headers = {"Authorization": "Bearer token-solo-prueba", "X-Station-Version": "test",
+                   "X-Correlation-Id": str(uuid4())}
+        with app.test_client() as http:
+            assert http.get(route).status_code == 401
+            from_barcode = http.get(route, headers=headers)
+            original = http.get(f"/api/integration/v1/manga-labels/{labels['labels'][0]['public_id']}/resolve", headers=headers)
+            assert from_barcode.status_code == original.status_code == 200
+            assert from_barcode.get_json() == original.get_json()
         assert "op_ot" not in resolved["manga"]
         weighed = confirm_manga_weighing(
             db.session,
@@ -921,7 +933,7 @@ def test_of_corrida_ot_mangas_y_etiqueta_usen_identidad_canonica(app):
             },
         )
         assert weighed["post_label"]["plantilla_version"] == (
-            "POSTPESAJE_TSPL_5"
+            "POSTPESAJE_TSPL_6"
         )
         assert "qr" not in weighed["post_label"]["payload"]
         assert weighed["post_label"]["payload"]["of_ot"] == (
@@ -3593,6 +3605,9 @@ def test_uat_m04_m05_m06_m07_relevo_stickers_y_frontera(app):
                 db.session, label_id=UUID(old_label["public_id"])
             )
         assert old_qr.value.code == "LABEL_INVALIDATED"
+        awaiting_print = resolve_manga_label_by_code(db.session, code=old_model.manga.codigo)
+        assert awaiting_print["label"]["public_id"] == new_label["public_id"]
+        assert not awaiting_print["can_weigh"]
         acknowledge_station_print_job(
             db.session, station_id=station.station_id,
             print_job_id=UUID(jobs[0]["print_job_id"]),
@@ -3606,6 +3621,7 @@ def test_uat_m04_m05_m06_m07_relevo_stickers_y_frontera(app):
             db.session, label_id=UUID(new_label["public_id"])
         )
         assert new_qr["manga"]["asignacion_vigente"]["maquinista_id"] == luis.id
+        assert resolve_manga_label_by_code(db.session, code=old_model.manga.codigo) == new_qr
         assert new_qr["manga"]["trabajo_color"]["id"] == work["id"]
 
         open_manga = mangas[7]

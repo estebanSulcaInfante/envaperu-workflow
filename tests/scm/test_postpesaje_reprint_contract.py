@@ -80,6 +80,13 @@ def test_real_postpesaje_preview_confirm_claim_ack_contract(app, legacy_fixture)
             data={"label_id": prelabel["public_id"], "capture_id": str(uuid4()), "peso_bruto_kg": "5.100", "tara_kg": "0.100", "tara_fuente": "TIPO_MANGA", "pesada_at": "2026-10-07T15:00:00-05:00", "reading_stable": True},
         )
         post = ScmEtiquetaManga.query.filter_by(public_id=UUID(weighed["post_label"]["public_id"])).one()
+        assert post.payload_json["template"]["version"] == "POSTPESAJE_TSPL_6"
+        if legacy_fixture:
+            previous = deepcopy(post.payload_json)
+            previous["template"]["version"] = "POSTPESAJE_TSPL_5"
+            post.payload_json, post.payload_hash = previous, _hash(previous)
+            post.plantilla_version = "POSTPESAJE_TSPL_5"
+            db.session.flush()
         original_payload = deepcopy(post.payload_json)
         original_hash = post.payload_hash
         original_job = db.session.get(ScmTrabajoImpresionManga, UUID(weighed["print_job_id"]))
@@ -110,6 +117,7 @@ def test_real_postpesaje_preview_confirm_claim_ack_contract(app, legacy_fixture)
         assert isinstance(claim["payload_hash"], str)
         assert claim["payload_hash"] == _hash(claim["payload"])
         assert claim["source_payload_hash"] == original_hash
+        assert claim["payload"]["template"]["version"] == original_payload["template"]["version"]
         if legacy_fixture:
             assert identity["mode"] == "LEGACY_MANGA_SNAPSHOT"
             assert identity["pieza"] is None
