@@ -189,15 +189,7 @@ def _unit_by_code(session, code):
     canonical_code = code
     if code.startswith("L1|"):
         canonical_code = json.dumps({"v": 1, "label_id": code[3:]}, separators=(",", ":"))
-    try:
-        resolved = custody_unit_by_code(session, canonical_code)
-    except ScmServiceError as error:
-        # The read-only label preview must still identify the unit after its
-        # current sticker is invalidated; it deliberately omits ``qr_value``.
-        # Custody/outgoing commands keep the canonical blocking error.
-        if error.code != "KG_LABEL_NOT_PRINTABLE":
-            raise
-        resolved = None
+    resolved = custody_unit_by_code(session, canonical_code)
     if resolved is not None:
         return resolved
     # Human manga codes are retained as a supported legacy alias.  Resolve
@@ -394,6 +386,9 @@ def _source_identity(session, unit, *, lock=False):
 def _assert_current_label(session, unit, label_id):
     """Bind a scanned QR to the current manga or KG-unit label resolver."""
     if label_id is None:
+        if unit is not None:
+            from app.services.scm_kg_custody_service import _assert_current_unit_label
+            _assert_current_unit_label(session, unit)
         return
     if unit is None:
         raise ScmServiceError("LABEL_NOT_CURRENT", "La etiqueta no corresponde a una identidad vigente.", status_code=409)
@@ -554,7 +549,16 @@ def label(session, actor_id, codigo):
         if qr_value is not None:
             payload["qr_value"] = qr_value
         return payload
-    unit = _unit_by_code(session, code)
+    try:
+        unit = _unit_by_code(session, code)
+    except ScmServiceError as error:
+        if error.code != "KG_LABEL_NOT_PRINTABLE":
+            raise
+        # A read-only preview by inventory number may show the article even
+        # after its sticker is void. Scans and movement commands stay strict.
+        unit = session.scalar(select(ScmUnidadFisicaKg).where(ScmUnidadFisicaKg.codigo == code))
+        if unit is None:
+            raise
     if unit is None:
         raise ScmServiceError("QR_NOT_FOUND", "La identidad de retorno no existe.", status_code=404)
     payload = _unit_label_payload(unit)

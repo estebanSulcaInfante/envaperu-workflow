@@ -113,6 +113,10 @@ def test_label_exposes_compact_qr_for_current_kg_identity(app):
         current_label.estado = "INVALIDADA"
         db.session.commit()
         assert "qr_value" not in label(db.session, actor.id, unit.codigo)
+        for scan in (unit.codigo, payload["qr_value"], f"L1|{label_id}"):
+            with pytest.raises(ScmServiceError) as invalidated:
+                _unit_by_code(db.session, scan)
+            assert invalidated.value.code == "KG_LABEL_NOT_PRINTABLE"
         assert _aliases_by_unit(db.session, [unit.id])[unit.id] == []
         for stale in (f'{{"label_id":"{old_label_id}","v":1}}', f"L1|{old_label_id}"):
             with pytest.raises(ScmServiceError) as error:
@@ -243,6 +247,21 @@ def test_pending_union_revalidates_label_id_before_receiving(app):
                 }, uuid4(),
             )
         assert error.value.code == "LABEL_NOT_CURRENT"
+
+        from app.models.scm_inventory_kg import ScmEtiquetaUnidadKg, ScmUnidadFisicaKg
+        pending_unit = db.session.query(ScmUnidadFisicaKg).filter_by(codigo=pending["codigo"]).one()
+        pending_label = db.session.query(ScmEtiquetaUnidadKg).filter_by(unidad_id=pending_unit.id).one()
+        pending_label.estado = "INVALIDADA"
+        db.session.commit()
+        with pytest.raises(ScmServiceError) as invalidated:
+            dispatch(db.session, actor.id, "ESTACION-2", "/receive", {
+                "codigo": pending["codigo"],
+                "captura": {
+                    "token": "invalidated-barcode", "codigo": pending["codigo"],
+                    "kg": "3.000", "base": "NT", "captured_at": "2026-11-19T10:00:00Z",
+                },
+            }, uuid4())
+        assert invalidated.value.code == "KG_LABEL_NOT_PRINTABLE"
 
 
 def test_confirmed_receive_operation_replays_even_after_source_state_changes(app):
