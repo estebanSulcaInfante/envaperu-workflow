@@ -170,6 +170,15 @@ def test_web_ficha_projects_mesa_inventory_and_union_as_read_only_kg_identity(ap
             assert ficha["acciones"] == {}
             assert ficha["manga"]["codigo"] in {shadow.codigo, union.codigo}
 
+        unit.kg_entregado = "6.200"
+        unit.kg_verificados = None
+        unit.estado_logistico = "RETIRADA_ARMADO"
+        db.session.commit()
+        for scan in (shadow.codigo, '{"v":1,"label_id":"%s"}' % label.public_id):
+            en_armado = resolve_manga_web_ficha(db.session, actor_id=actor.id, entrada=scan)
+            assert en_armado["pesaje"]["origen"] == "RETIRO_A_ARMADO"
+            assert en_armado["pesaje"]["peso_neto_kg"] == "6.200"
+
         # A later partial return updates the canonical unit, not the old Mesa
         # shadow/union snapshot.  Bars and the current KG QR stay equivalent.
         unit.kg_verificados = "2.500"
@@ -197,6 +206,13 @@ def test_web_ficha_projects_mesa_inventory_and_union_as_read_only_kg_identity(ap
         assert historical_bar["manga"] == historical_qr["manga"]
         assert historical_bar["pesaje"]["peso_neto_kg"] is None
         assert historical_bar["inventario_kg"]["unidad_estado_logistico"] == "REVERSADA"
+        label.estado = "INVALIDADA"
+        db.session.commit()
+        consulta = resolve_manga_web_ficha(db.session, actor_id=actor.id, entrada=shadow.codigo)
+        assert consulta["etiqueta"]["estado"] == "INVALIDADA" and consulta["acciones"] == {}
+        with pytest.raises(ScmServiceError) as invalidada:
+            resolve_manga_web_ficha(db.session, actor_id=actor.id, entrada='{"v":1,"label_id":"%s"}' % label.public_id)
+        assert invalidada.value.code == "KG_LABEL_NOT_PRINTABLE"
 
 
 def test_kg_outgoing_accepts_plain_of_code_only_when_current_prepesaje_is_valid(app):

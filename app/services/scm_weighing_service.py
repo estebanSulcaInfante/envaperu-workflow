@@ -963,8 +963,9 @@ def _resolve_mesa_web_ficha(session, *, actor, raw):
                 return None
     if unit is None:
         raise ScmServiceError("KG_IDENTITY_MISSING", "La identidad KG no tiene unidad física vigente.", status_code=409)
-    from app.services.scm_kg_custody_service import _assert_current_unit_label, _scope_unit
-    _assert_current_unit_label(session, unit)
+    # The visible number identifies the physical unit for consultation, even
+    # when the sticker is void. The QR branch above validates its issuance.
+    from app.services.scm_kg_custody_service import _scope_unit
     _scope_unit(session, actor, unit)
 
     # A production-linked receipt wins over any historical Mesa shadow.  This
@@ -1004,6 +1005,10 @@ def _resolve_mesa_web_ficha(session, *, actor, raw):
             if current_receipt is not None
             else unit.kg_verificados
         )
+        if net is None and unit.estado_logistico == "RETIRADA_ARMADO":
+            net = unit.kg_entregado
+            if net is not None:
+                source_kind = "RETIRO_A_ARMADO"
     logistics_state = unit.estado_logistico
     quality_state = unit.estado_calidad
     active_kg = current_receipt
