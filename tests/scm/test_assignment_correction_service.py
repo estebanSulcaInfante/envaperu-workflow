@@ -1,7 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from decimal import Decimal
-from datetime import date
+from datetime import date, datetime
 from threading import Barrier
 from uuid import UUID, uuid4
 
@@ -85,14 +85,27 @@ def _work(*, work_id=None, machine=10, operation="op-1", run="run-1", color=7, r
         codigo="TRABAJO-1",
         orden_trabajo_id=1,
         orden_operacion_id=operation,
-        orden_trabajo=SimpleNamespace(maquina_id=machine, codigo_ot="OT-1", estado="EN_EJECUCION"),
+        orden_trabajo=SimpleNamespace(
+            maquina_id=machine,
+            maquina=None,
+            codigo_ot="OT-1",
+            estado="EN_EJECUCION",
+            turno="DIA",
+            maquina_nombre_snapshot="MAQ-10",
+            maquina_codigo_snapshot="MAQ-10",
+            tipo_ot="FABRICACION",
+            ot_fabricacion_contexto=None,
+            fecha=date(2026, 9, 19),
+            public_id=uuid4(),
+            timezone_snapshot="America/Lima",
+        ),
         trabajo_color=SimpleNamespace(
             corrida_fabricacion_id=run,
             color_id_snapshot=color,
             receta_revision_id_snapshot=recipe,
             receta_hash_snapshot="hash-1",
         ),
-        orden_operacion=SimpleNamespace(salidas=[]),
+        orden_operacion=SimpleNamespace(codigo="OF-1", salidas=[]),
         estado="EN_EJECUCION",
         asignaciones_personal=[],
     )
@@ -291,6 +304,8 @@ def test_etiqueta_de_control_usa_trabajo_vigente_del_tramo_corregido():
         conteo_acumulado_un=None,
         peso_neto_kg=Decimal("8"),
         aporte_desde_control_anterior_kg=Decimal("3"),
+        pesado_at=datetime(2026, 9, 19, 16, 0),
+        timezone_snapshot="America/Lima",
     )
 
     payload = scm_weighing_service._control_label_payload(
@@ -300,6 +315,7 @@ def test_etiqueta_de_control_usa_trabajo_vigente_del_tramo_corregido():
     assert payload["trabajo_color_id"] == str(target.id)
     assert payload["trabajo_color_codigo"] == target.codigo
     assert payload["of_ot"] == "OF-1 - OT-B"
+    assert payload["pesada_at"] == "2026-09-19T11:00:00-05:00"
 
 
 def test_correccion_aplicada_conserva_ingreso_y_saldo_kg_y_replay_no_duplica(app):

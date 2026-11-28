@@ -369,6 +369,39 @@ def _aware_datetime(value, field="pesada_at"):
     return parsed
 
 
+def _local_label_timestamp(value, timezone_name):
+    """Serialize a weighing instant in the plant timezone for a label.
+
+    Station captures are sent as UTC.  SQLite drops the offset when it binds a
+    timezone-aware ``DateTime`` column, so a naive value read back from SQLite
+    is the stored UTC wall clock and must be made aware as UTC before the
+    timezone snapshot is applied.  PostgreSQL retains the aware value and is
+    normalized through the same conversion.
+    """
+    if isinstance(value, str):
+        value = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(ZoneInfo(timezone_name or "UTC")).isoformat()
+
+
+def _correction_label_timestamp(manga, current_projection, proposed):
+    """Keep the latest effective timestamp for a replacement label.
+
+    The current label is the durable local-time snapshot.  Prefer it when a
+    correction only changes weight so SQLite cannot reinterpret the original
+    stored wall clock; old labels without this field retain the projection
+    fallback for backward compatibility.
+    """
+    if "pesada_at" in proposed:
+        return _aware_datetime(proposed["pesada_at"])
+    label = _current_label(manga, "POSTPESAJE")
+    payload = getattr(label, "payload_json", None) if label is not None else None
+    if isinstance(payload, dict) and payload.get("pesada_at"):
+        return payload["pesada_at"]
+    return current_projection["pesada_at"]
+
+
 def _current_label(manga, label_type):
     return next(
         (
@@ -1755,6 +1788,9 @@ def _control_label_payload(manga, control, label_id, version):
             "qr_required": False,
         },
         "generated_at": utc_now().isoformat(),
+        "pesada_at": _local_label_timestamp(
+            control.pesado_at, control.timezone_snapshot
+        ),
         "fecha_ot": current_ot.fecha.isoformat(),
         **_label_resources(current_ot),
         "maquinista": worker.nombre_completo if worker else None,
@@ -1868,6 +1904,9 @@ def _post_label_payload(manga, weighing, label_id, version):
             "qr_required": False,
         },
         "generated_at": utc_now().isoformat(),
+        "pesada_at": _local_label_timestamp(
+            weighing.pesada_at, weighing.timezone_snapshot
+        ),
         "fecha_ot": closing_ot.fecha.isoformat(),
         **_label_resources(closing_ot),
         "ot_cierre": closing_ot.codigo_ot,
@@ -3900,8 +3939,12 @@ def approve_weighing_correction(
             "cantidad_confirmada",
             allow_zero=is_kg,
         )
+        # Resolve this before invalidating the current POSTPESAJE label: its
+        # frozen payload is the reliable local-time snapshot for a correction
+        # that changes only weight, including SQLite rows whose offset was
+        # discarded on read.
         weighed_at = _aware_datetime(
-            proposed.get("pesada_at", current["pesada_at"])
+            _correction_label_timestamp(manga, current, proposed)
         )
         local_date = weighed_at.astimezone(
             ZoneInfo(weighing.timezone_snapshot)
@@ -4070,6 +4113,12 @@ def approve_weighing_correction(
             kg_produccion_ot=production_kg,
             cantidad_confirmada=quantity,
             fuente_cantidad="CORRECCION_AUTORIZADA",
+            # A replacement label must retain the effective measured instant.
+            # If the correction explicitly changes it, use that aware value;
+            # otherwise reuse the current projection so a later correction
+            # cannot regress to the original weighing timestamp.
+            pesada_at=weighed_at,
+            timezone_snapshot=weighing.timezone_snapshot,
         )
         payload = _post_label_payload(
             manga, projected_weighing, label_id, version

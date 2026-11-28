@@ -81,6 +81,7 @@ def test_real_postpesaje_preview_confirm_claim_ack_contract(app, legacy_fixture)
         )
         post = ScmEtiquetaManga.query.filter_by(public_id=UUID(weighed["post_label"]["public_id"])).one()
         assert post.payload_json["template"]["version"] == "POSTPESAJE_TSPL_6"
+        assert post.payload_json["pesada_at"] == "2026-10-07T15:00:00-05:00"
         if legacy_fixture:
             previous = deepcopy(post.payload_json)
             previous["template"]["version"] = "POSTPESAJE_TSPL_5"

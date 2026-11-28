@@ -4,7 +4,7 @@ from uuid import UUID, uuid4
 import pytest
 
 from app.extensions import db
-from app.models.scm_ot import ScmManga
+from app.models.scm_ot import ScmEtiquetaManga, ScmManga
 from app.services.scm_manga_detail_service import (
     _parse_group,
     get_manga_detail,
@@ -292,6 +292,13 @@ def test_detail_vigente_timestamp_matches_original_and_normalizes_correction_off
             correction_id=UUID(correction["id"]), operation_id=uuid4(),
             data={"motivo_aprobacion": "Offset verificado"},
         )
+        replacement = (
+            ScmEtiquetaManga.query
+            .filter_by(manga_id=manga.id, tipo="POSTPESAJE")
+            .order_by(ScmEtiquetaManga.version.desc())
+            .first()
+        )
+        assert replacement.payload_json["pesada_at"] == "2026-09-19T13:45:00-05:00"
         after = get_manga_detail(db.session, actor_id=creator.id, public_id=manga.public_id)
         vigente = after["secciones"]["pesajes_correcciones_reaperturas"]["vigente"]
         correction_result = after["secciones"]["pesajes_correcciones_reaperturas"]["pesajes"][0]["correcciones"][0]["resultado"]
