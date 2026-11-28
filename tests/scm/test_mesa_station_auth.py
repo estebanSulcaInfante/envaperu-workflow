@@ -50,7 +50,7 @@ def mesa_tokens(app):
     )
     e2_station_id = _station(
         app, station_code="MESA-ESTACION-2", actor_code="ESTACION-2",
-        token=e2, capabilities=("INVENTARIO_VER", "INVENTARIO_AJUSTAR", "INVENTARIO_CONTEO_C66"),
+        token=e2, capabilities=("INVENTARIO_VER", "INVENTARIO_AJUSTAR", "INVENTARIO_CONTEO_C66", "RETORNO_RECIBIR"),
     )
     return {"e1": e1, "e2": e2, "e1_station_id": e1_station_id, "e2_station_id": e2_station_id}
 
@@ -65,6 +65,7 @@ def _headers(token, *, key=True):
 def test_e1_is_limited_to_inventory_and_cannot_use_generic_station_api(app, client, mesa_tokens, monkeypatch):
     monkeypatch.delenv("SCM_MESA_INVENTARIO_HABILITADO", raising=False)
     monkeypatch.delenv("SCM_MESA_MOVIMIENTOS_HABILITADOS", raising=False)
+    monkeypatch.setenv("SCM_MESA_RETORNOS_HABILITADOS", "1")
     e1 = _headers(mesa_tokens["e1"])
 
     assert client.get("/api/integration/v1/mesa/inventario/estado", headers=e1).status_code == 200
@@ -109,6 +110,57 @@ def test_e2_gates_remain_separate_from_inventory_flag(app, client, mesa_tokens, 
     monkeypatch.delenv("SCM_MESA_INVENTARIO_HABILITADO", raising=False)
     response = client.post("/api/integration/v1/mesa/inventario/antiguas", headers=e2, json={})
     assert response.status_code == 409
+
+
+def test_return_flag_is_scoped_and_overrides_legacy_gate(app, client, mesa_tokens, monkeypatch):
+    """Return writes have an explicit gate without opening legacy adjustments."""
+    monkeypatch.setenv("SCM_MESA_INVENTARIO_HABILITADO", "1")
+    monkeypatch.setenv("SCM_MESA_MOVIMIENTOS_HABILITADOS", "1")
+    monkeypatch.setenv("SCM_MESA_RETORNOS_HABILITADOS", "0")
+    e2 = _headers(mesa_tokens["e2"])
+
+    for path in ("unions", "receive"):
+        blocked = client.post(f"/api/integration/v1/mesa/{path}", headers=e2, json={})
+        assert blocked.status_code == 409
+        assert "retorno" in blocked.get_json()["error"].lower()
+
+    state = client.get("/api/integration/v1/mesa/state", headers=e2)
+    assert state.status_code == 200
+    assert state.get_json()["retornos_habilitados"] is False
+    assert "retorno" in state.get_json()["retornos_mensaje"].lower()
+
+
+def test_return_flag_opens_only_returns_and_keeps_legacy_adjustment_closed(app, client, mesa_tokens, monkeypatch):
+    monkeypatch.setenv("SCM_MESA_INVENTARIO_HABILITADO", "1")
+    monkeypatch.delenv("SCM_MESA_MOVIMIENTOS_HABILITADOS", raising=False)
+    monkeypatch.setenv("SCM_MESA_RETORNOS_HABILITADOS", "1")
+    e2 = _headers(mesa_tokens["e2"])
+
+    # The return gate is open: this reaches payload validation instead of the
+    # station rollout 409, without requiring a real union fixture here.
+    opened = client.post("/api/integration/v1/mesa/unions", headers=e2, json={})
+    assert opened.status_code == 422
+
+    legacy = client.post("/api/integration/v1/mesa/inventario/faltantes", headers=e2, json={})
+    assert legacy.status_code == 409
+    assert "ajustes directos" in legacy.get_json()["error"].lower()
+
+    state = client.get("/api/integration/v1/mesa/state", headers=e2)
+    assert state.status_code == 200
+    assert state.get_json()["retornos_habilitados"] is True
+
+
+def test_return_flag_falls_back_to_legacy_for_existing_deployments(app, client, mesa_tokens, monkeypatch):
+    monkeypatch.delenv("SCM_MESA_RETORNOS_HABILITADOS", raising=False)
+    monkeypatch.setenv("SCM_MESA_MOVIMIENTOS_HABILITADOS", "1")
+    e2 = _headers(mesa_tokens["e2"])
+
+    opened = client.post("/api/integration/v1/mesa/unions", headers=e2, json={})
+    assert opened.status_code == 422
+
+    state = client.get("/api/integration/v1/mesa/state", headers=e2)
+    assert state.status_code == 200
+    assert state.get_json()["retornos_habilitados"] is True
 
 
 def test_capture_station_and_kg_base_are_bound_to_authenticated_station(app, mesa_tokens):

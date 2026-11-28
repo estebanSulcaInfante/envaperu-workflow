@@ -29,6 +29,20 @@ _STATION_PROFILES = {
     },
 }
 _INVENTORY_FLAG = "SCM_MESA_INVENTARIO_HABILITADO"
+_RETURNS_FLAG = "SCM_MESA_RETORNOS_HABILITADOS"
+_MOVEMENTS_FLAG = "SCM_MESA_MOVIMIENTOS_HABILITADOS"
+_RETURNS_CLOSED_MESSAGE = (
+    "Los retornos de Mesa están cerrados por configuración; "
+    "verifica SCM_MESA_RETORNOS_HABILITADOS antes de reintentar."
+)
+
+
+def _returns_enabled():
+    """Use the explicit return gate, falling back to the legacy gate once."""
+    configured = os.environ.get(_RETURNS_FLAG)
+    if configured is None:
+        configured = os.environ.get(_MOVEMENTS_FLAG)
+    return configured == "1"
 
 
 def _invalid_credential():
@@ -98,7 +112,11 @@ def mesa_operation(operation):
         return jsonify(error="La cuenta de esta estación solo puede operar Inventario de Mesa."), 403
     if request.method == "GET":
         if path == "/state":
-            return jsonify(returns.vista_state(db.session, g.mesa_actor_id))
+            payload = returns.vista_state(db.session, g.mesa_actor_id)
+            enabled = _returns_enabled()
+            payload["retornos_habilitados"] = enabled
+            payload["retornos_mensaje"] = None if enabled else _RETURNS_CLOSED_MESSAGE
+            return jsonify(payload)
         if path == "/inventario/estado":
             vista = request.args.get("vista")
             if vista == "pendientes":
@@ -137,10 +155,10 @@ def mesa_operation(operation):
         )
     if path.startswith("/inventario/") and os.environ.get(_INVENTORY_FLAG) != "1":
         return jsonify(error="El Inventario de Mesa está en puesta en marcha. Los registros se habilitarán tras validar la captura y la impresora."), 409
-    if path == "/inventario/faltantes" and os.environ.get("SCM_MESA_MOVIMIENTOS_HABILITADOS") != "1":
+    if path == "/inventario/faltantes" and os.environ.get(_MOVEMENTS_FLAG) != "1":
         return jsonify(error="Los ajustes directos de C66 están cerrados; usa la aprobación de sesión."), 409
-    if path in ("/unions", "/receive") and os.environ.get("SCM_MESA_MOVIMIENTOS_HABILITADOS") != "1":
-        return jsonify(error="Estación 2 está en puesta en marcha. Los registros se habilitarán tras probar la balanza, la impresora y el lector."), 409
+    if path in ("/unions", "/receive") and not _returns_enabled():
+        return jsonify(error=_RETURNS_CLOSED_MESSAGE), 409
     try:
         key = UUID(request.headers["Idempotency-Key"])
     except (KeyError, ValueError):

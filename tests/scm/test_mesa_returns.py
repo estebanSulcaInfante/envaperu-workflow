@@ -181,7 +181,7 @@ def test_pending_union_revalidates_label_id_before_receiving(app):
         ScmUnidadFisicaKg,
     )
     from app.models.trabajador import RolOperativo, Trabajador
-    from app.services.scm_mesa_returns import dispatch
+    from app.services.scm_mesa_returns import dispatch, label
 
     with app.app_context():
         capability = ScmCapacidad(codigo="RETORNO_RECIBIR", nombre="Retorno Mesa")
@@ -235,6 +235,10 @@ def test_pending_union_revalidates_label_id_before_receiving(app):
             {"origenes": [units[0].codigo, units[1].codigo]}, uuid4(),
         )
         assert status == 201
+        printed = label(db.session, actor.id, pending["codigo"])
+        assert printed["union_id"] == pending["id"]
+        assert printed["union_operation_id"] == pending["union_operation_id"]
+        assert printed["receipt_operation_id"] is None
         with pytest.raises(ScmServiceError) as error:
             dispatch(
                 db.session, actor.id, "ESTACION-2", "/receive",
@@ -446,7 +450,7 @@ def test_simple_return_can_complete_a_second_cycle(app):
     from app.models.scm_inventory_operations import ScmAlmacen, ScmAlmacenTrabajador
     from app.models.scm_mesa_returns import ScmMesaRetornoRecibo
     from app.models.trabajador import RolOperativo, Trabajador
-    from app.services.scm_mesa_returns import dispatch
+    from app.services.scm_mesa_returns import dispatch, label, vista_state
 
     with app.app_context():
         capability = ScmCapacidad(codigo="RETORNO_RECIBIR", nombre="Retorno Mesa")
@@ -537,3 +541,9 @@ def test_simple_return_can_complete_a_second_cycle(app):
         assert second[0]["neto"] == "3.000"
         assert second[0]["operation_id"] != first[0]["operation_id"]
         assert db.session.query(ScmMesaRetornoRecibo).count() == 2
+        state = vista_state(db.session, actor.id)
+        assert {item["operation_id"] for item in state["receipts"]} == {
+            str(row.operation_id) for row in db.session.query(ScmMesaRetornoRecibo).all()
+        }
+        latest_label = label(db.session, actor.id, unit.codigo)
+        assert latest_label["receipt_operation_id"] == second[0]["operation_id"]

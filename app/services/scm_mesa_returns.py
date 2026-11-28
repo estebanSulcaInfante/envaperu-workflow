@@ -418,6 +418,7 @@ def _origin_items(data):
 def _union_payload(value):
     return {
         "id": str(value.id), "code": value.codigo, "codigo": value.codigo, "ciclo": value.ciclo, "estado": value.estado,
+        "union_operation_id": str(value.operation_id),
         "articulo_id": value.articulo_scm_id, "pieza": value.articulo.nombre if value.articulo else None,
         "pieza_codigo": value.pieza_color_sku,
         "color": value.color, "color_hex": _article_color_hex(value.articulo, value.color), "zona": value.zona_hallazgo,
@@ -519,6 +520,7 @@ def vista_state(session, actor_id):
     receipts = [{"code": item.codigo, "codigo": item.codigo, "cycle_id": item.ciclo,
                  "net_kg": _fmt(item.neto_kg),
                  "created_at": _iso(item.created_at), "id": str(item.id),
+                 "operation_id": str(item.operation_id),
                  "origins": [row.unidad_fisica.codigo if row.unidad_fisica else str(row.unidad_fisica_id) for row in item.origenes]}
                 for item in received_unions]
     pending_unions = [item for item in all_unions if item.estado != "RECIBIDA"]
@@ -543,7 +545,12 @@ def label(session, actor_id, codigo):
     code = _text(codigo, "codigo")
     pending = session.scalar(select(ScmMesaRetornoUnion).where(ScmMesaRetornoUnion.codigo == code).order_by(ScmMesaRetornoUnion.ciclo.desc()))
     if pending is not None:
+        latest_receipt = session.scalar(select(ScmMesaRetornoRecibo).where(
+            ScmMesaRetornoRecibo.union_id == pending.id,
+        ).order_by(ScmMesaRetornoRecibo.created_at.desc()).limit(1))
         payload = {"codigo": pending.codigo, "pieza": pending.articulo.nombre if pending.articulo else None, "pieza_codigo": pending.pieza_color_sku, "color": pending.color,
+                   "union_id": str(pending.id), "union_operation_id": str(pending.operation_id),
+                   "receipt_operation_id": str(latest_receipt.operation_id) if latest_receipt else None,
                    **_zone_payload(pending.zona_hallazgo), "neto": _fmt(pending.neto_kg), "bruto": _fmt(pending.bruto_kg), "tara": _fmt(pending.tara_kg)}
         qr_value = unit_qr_value(session, pending.unidad_fisica)
         if qr_value is not None:
@@ -562,6 +569,10 @@ def label(session, actor_id, codigo):
     if unit is None:
         raise ScmServiceError("QR_NOT_FOUND", "La identidad de retorno no existe.", status_code=404)
     payload = _unit_label_payload(unit)
+    latest_receipt = session.scalar(select(ScmMesaRetornoRecibo).where(
+        ScmMesaRetornoRecibo.unidad_fisica_id == unit.id,
+    ).order_by(ScmMesaRetornoRecibo.created_at.desc()).limit(1))
+    payload["receipt_operation_id"] = str(latest_receipt.operation_id) if latest_receipt else None
     qr_value = unit_qr_value(session, unit)
     if qr_value is not None:
         payload["qr_value"] = qr_value
