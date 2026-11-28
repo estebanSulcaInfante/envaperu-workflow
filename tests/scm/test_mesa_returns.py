@@ -387,6 +387,8 @@ def test_http_union_and_receive_state_use_distinct_operation_keys_and_receipt_ti
         assert state_receipt["operation_id"] == str(receipt.operation_id) == str(receive_key)
         receipt_at = receipt.created_at.replace(tzinfo=timezone.utc) if receipt.created_at.tzinfo is None else receipt.created_at.astimezone(timezone.utc)
         assert state_receipt["created_at"] == receipt_at.isoformat()
+        assert received["created_at"] == state_receipt["created_at"]
+        assert received["receipt_id"] == state_receipt["receipt_id"]
         assert receipt.created_at != union.created_at
 
 

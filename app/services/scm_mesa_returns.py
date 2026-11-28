@@ -808,11 +808,13 @@ def _receive(session, actor_id, station_id, data, operation_id):
     union.movimiento_id, union.existencia_id = movement.id, existence.id
     for origin in union.origenes:
         origin.estado, origin.terminal_at = "VACIADO_TERMINAL", _now()
-    session.add(ScmMesaRetornoRecibo(union_id=union.id, unidad_fisica_id=unit.id, movimiento_id=movement.id,
-                                     existencia_id=existence.id, captura_token=token, neto_kg=net,
-                                     ciclo=union.ciclo, actor_id=actor.id, operation_id=op_id))
+    receipt = ScmMesaRetornoRecibo(union_id=union.id, unidad_fisica_id=unit.id, movimiento_id=movement.id,
+                                   existencia_id=existence.id, captura_token=token, neto_kg=net,
+                                   ciclo=union.ciclo, actor_id=actor.id, operation_id=op_id)
+    session.add(receipt)
     session.flush()
     payload = {"code": union.codigo, "codigo": union.codigo, "cycle_id": union.ciclo, "estado": union.estado,
+               "receipt_id": str(receipt.id), "created_at": _iso(receipt.created_at),
                "net_kg": f"{net:.3f}", "neto": f"{net:.3f}",
                "movimiento_id": str(movement.id), "existencia_id": str(existence.id),
                "unidad_id": str(unit.public_id), "operation_id": str(op_id), "tipo_movimiento": "RETORNO_ENTRADA"}
