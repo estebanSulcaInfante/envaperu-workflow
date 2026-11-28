@@ -189,7 +189,15 @@ def _unit_by_code(session, code):
     canonical_code = code
     if code.startswith("L1|"):
         canonical_code = json.dumps({"v": 1, "label_id": code[3:]}, separators=(",", ":"))
-    resolved = custody_unit_by_code(session, canonical_code)
+    try:
+        resolved = custody_unit_by_code(session, canonical_code)
+    except ScmServiceError as error:
+        # The read-only label preview must still identify the unit after its
+        # current sticker is invalidated; it deliberately omits ``qr_value``.
+        # Custody/outgoing commands keep the canonical blocking error.
+        if error.code != "KG_LABEL_NOT_PRINTABLE":
+            raise
+        resolved = None
     if resolved is not None:
         return resolved
     # Human manga codes are retained as a supported legacy alias.  Resolve

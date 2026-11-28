@@ -35,6 +35,7 @@ from app.models.scm_ot import (
 from app.models.scm_warehouse import ScmExistenciaManga
 from app.models.scm_inventory_kg import (
     ScmDivisionUnidadKg,
+    ScmEtiquetaUnidadKg,
     ScmExistenciaMangaKg,
     ScmMedicionUnidadKg,
     ScmMovimientoInventarioKg,
@@ -43,6 +44,8 @@ from app.models.scm_inventory_kg import (
     ScmSaldoInventarioKg,
     ScmUnidadFisicaKg,
 )
+from app.models.scm_mesa_inventory import ScmMesaInventarioManga
+from app.models.scm_mesa_returns import ScmMesaRetornoUnion
 from app.models.scm_articulos import ScmArticulo
 from app.services.scm_ot_service import (
     _complete_operation,
@@ -879,6 +882,150 @@ def _historical_manga_web_ficha(session, code):
     }
 
 
+def _mesa_catalog_identity(article, *, piece_sku=None, color=None):
+    """Project catalog color only when it is attached to the scanned article."""
+    variant = getattr(article, "pieza_color", None) if article is not None else None
+    piece_color = getattr(variant, "pieza_color", None) if variant is not None else None
+    color_rel = getattr(piece_color, "color_produccion_rel", None) if piece_color is not None else None
+    resolved_sku = piece_sku or getattr(variant, "pieza_color_sku", None)
+    resolved_color = color or getattr(color_rel, "nombre", None)
+    identity = None
+    if resolved_color:
+        identity = {
+            "id": getattr(color_rel, "id", None),
+            "nombre": resolved_color,
+            "hex": getattr(color_rel, "hex_referencia", None),
+            "base": None,
+            "familia": None,
+        }
+    return resolved_sku, resolved_color, identity
+
+
+def _resolve_mesa_web_ficha(session, *, actor, raw):
+    """Resolve Mesa identities for the read-only Manga Ficha contract.
+
+    ``INV-MESA-*`` and ``UNION-*`` are operational aliases of one canonical
+    KG unit.  The resolver never creates a shadow, derives production data or
+    exposes commands; it only projects the latest identity/custody facts.
+    """
+    source_row = None
+    source_kind = None
+    label_id = None
+    if raw.startswith("{"):
+        try:
+            payload = json.loads(raw)
+            label_id = uuid.UUID(str(payload.get("label_id"))) if isinstance(payload, dict) and payload.get("label_id") else None
+        except (TypeError, ValueError, json.JSONDecodeError, AttributeError):
+            return None
+        if label_id is None:
+            return None
+        label = session.scalar(select(ScmEtiquetaUnidadKg).where(ScmEtiquetaUnidadKg.public_id == label_id))
+        if label is None:
+            return None
+        # Custody's parser enforces current-version and printable-state rules.
+        from app.services.scm_kg_custody_service import _unit_by_code as custody_resolver
+        unit = custody_resolver(session, raw, actor=actor)
+        if unit is None:
+            return None
+        # A logistical KG QR from Production is not a Mesa ficha.  Only a
+        # unit already represented by a Mesa shadow or return union may enter
+        # this projection; the regular manga QR path handles production.
+        source_row = session.scalar(
+            select(ScmMesaRetornoUnion)
+            .where(ScmMesaRetornoUnion.unidad_fisica_id == unit.id)
+            .order_by(ScmMesaRetornoUnion.ciclo.desc(), ScmMesaRetornoUnion.created_at.desc())
+        )
+        if source_row is None:
+            source_row = session.scalar(
+                select(ScmMesaInventarioManga)
+                .where(ScmMesaInventarioManga.unidad_fisica_id == unit.id)
+                .order_by(ScmMesaInventarioManga.updated_at.desc(), ScmMesaInventarioManga.created_at.desc())
+            )
+        if source_row is None:
+            return None
+        source_kind = "MESA"
+    else:
+        source_row = session.scalar(select(ScmMesaInventarioManga).where(ScmMesaInventarioManga.codigo == raw))
+        if source_row is not None:
+            unit = session.get(ScmUnidadFisicaKg, source_row.unidad_fisica_id)
+            source_kind = "MESA"
+        else:
+            source_row = session.scalar(
+                select(ScmMesaRetornoUnion)
+                .where(ScmMesaRetornoUnion.codigo == raw)
+                .order_by(ScmMesaRetornoUnion.ciclo.desc(), ScmMesaRetornoUnion.created_at.desc())
+            )
+            if source_row is not None:
+                unit = session.get(ScmUnidadFisicaKg, source_row.unidad_fisica_id)
+                source_kind = "MESA"
+            else:
+                return None
+    if unit is None:
+        raise ScmServiceError("KG_IDENTITY_MISSING", "La identidad KG no tiene unidad física vigente.", status_code=409)
+    from app.services.scm_kg_custody_service import _assert_current_unit_label, _scope_unit
+    _assert_current_unit_label(session, unit)
+    _scope_unit(session, actor, unit)
+
+    active_kg = session.scalar(
+        select(ScmExistenciaMangaKg)
+        .where(
+            ScmExistenciaMangaKg.unidad_fisica_kg_id == unit.id,
+            ScmExistenciaMangaKg.estado_logistico != "REVERSADA",
+        )
+        .order_by(ScmExistenciaMangaKg.recibida_at.desc())
+    )
+    # A current receipt (including a partial return) supersedes the original
+    # Mesa shadow/union snapshot.  Fall back to the source snapshot only when
+    # no active canonical receipt exists yet.
+    net = active_kg.cantidad_fisica_kg if active_kg is not None else None
+    if net is None and source_row is not None:
+        net = getattr(source_row, "neto_kg", None)
+    if net is None:
+        net = unit.kg_verificados
+    net = format(Decimal(net).quantize(KG_QUANTUM), "f") if net is not None else None
+    article = unit.articulo
+    source_piece_sku = getattr(source_row, "pieza_color_sku", None) if source_row is not None else None
+    source_color = getattr(source_row, "color", None) if source_row is not None else None
+    piece_sku, color_name, color_identity = _mesa_catalog_identity(
+        article, piece_sku=source_piece_sku, color=source_color
+    )
+    code = getattr(source_row, "codigo", None) if source_row is not None else unit.codigo
+    state = getattr(source_row, "estado", None) if source_row is not None else unit.estado_logistico
+    logistics_state = active_kg.estado_logistico if active_kg is not None else unit.estado_logistico
+    return {
+        "entrada": {
+            "tipo": "QR_KG" if label_id is not None else "MESA_CODE",
+            "label_id": str(label_id) if label_id is not None else None,
+            "codigo": code,
+        },
+        "manga": {
+            "id": str(unit.public_id), "codigo": code, "tipo": "KG",
+            "estado": state, "version": unit.version,
+            "articulo_codigo": article.codigo if article is not None else None,
+            "articulo_nombre": article.nombre if article is not None else None,
+            "pieza_color_sku": piece_sku, "color": color_name,
+            "color_identidad": color_identity, "tipo_manga": None,
+            "cantidad_asignada_un": None,
+        },
+        "etiqueta": {"id": str(label_id) if label_id is not None else None, "estado": "IMPRESA" if label_id is not None else None, "sustituida": False},
+        "pesaje": {
+            "estado": state, "final_vigente": False, "origen": source_kind,
+            "peso_neto_kg": net, "ultimo_control_neto_kg": None,
+        },
+        "inventario_kg": {
+            "estado_logistico": active_kg.estado_logistico if active_kg is not None else unit.estado_logistico,
+            "estado_calidad": active_kg.estado_calidad if active_kg is not None else unit.estado_calidad,
+            "unidad_estado_logistico": logistics_state, "unidad_id": str(unit.public_id),
+        },
+        "estado_produccion": {
+            "cerrada": False, "estado_manga": state, "dominio": "SCM_MESA_KG",
+        },
+        # Mesa identities are read-only here.  Retiro, retorno, reapertura and
+        # production weighing stay on their own capability-gated endpoints.
+        "acciones": {},
+    }
+
+
 def resolve_manga_web_ficha(session, *, actor_id, entrada):
     """Resolve a manga web ficha without creating an operational intention.
 
@@ -906,6 +1053,10 @@ def resolve_manga_web_ficha(session, *, actor_id, entrada):
             "entrada debe contener el QR JSON o código de manga.",
             status_code=422,
         )
+
+    mesa_ficha = _resolve_mesa_web_ficha(session, actor=actor, raw=raw)
+    if mesa_ficha is not None:
+        return mesa_ficha
 
     source = None
     label_id = None

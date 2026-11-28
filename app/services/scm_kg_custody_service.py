@@ -2,6 +2,7 @@
 import copy
 import hashlib
 import json
+import re
 from datetime import datetime, timezone
 from decimal import Decimal
 from uuid import UUID, uuid4, uuid5
@@ -175,6 +176,57 @@ def _scope_unit(session, actor, unit):
     return unit
 
 
+_PLAIN_MANGA_CODE = re.compile(r"OF[0-9A-Z]+-OT[0-9A-Z]+-M[0-9A-Z]+\Z", re.IGNORECASE)
+
+
+def _resolve_plain_manga_unit(session, code, *, actor=None):
+    """Resolve an OF/OT/M barcode through the current PREPESAJE label."""
+    value = str(code or "").strip().upper()
+    manga = session.scalar(select(ScmManga).where(ScmManga.codigo == value))
+    if manga is None:
+        return None
+    if manga.estado == "ANULADA":
+        raise ScmServiceError("MANGA_NO_VIGENTE", "La manga de la etiqueta PREPESAJE no está vigente.", status_code=409)
+    label = session.scalar(
+        select(ScmEtiquetaManga)
+        .where(ScmEtiquetaManga.manga_id == manga.id, ScmEtiquetaManga.tipo == "PREPESAJE")
+        .order_by(ScmEtiquetaManga.version.desc(), ScmEtiquetaManga.id.desc())
+    )
+    if label is None:
+        raise ScmServiceError("KG_IDENTITY_MISSING", "La manga no tiene una etiqueta PREPESAJE vigente.", status_code=409)
+    if label.estado == "INVALIDADA":
+        raise ScmServiceError("ETIQUETA_INVALIDADA", "La etiqueta fue reemplazada. Escanea la versión vigente.", status_code=409)
+    if label.estado != "IMPRESA":
+        raise ScmServiceError("ETIQUETA_NO_IMPRESA", "La etiqueta PREPESAJE todavía no fue confirmada como impresa.", status_code=409)
+    existence = session.scalar(
+        select(ScmExistenciaMangaKg)
+        .where(ScmExistenciaMangaKg.manga_id == manga.id, ScmExistenciaMangaKg.estado_logistico != "REVERSADA")
+        .order_by(ScmExistenciaMangaKg.recibida_at.desc())
+    )
+    if existence is None or existence.unidad_fisica_kg_id is None:
+        raise ScmServiceError("KG_IDENTITY_MISSING", "La manga no tiene una identidad KG vigente.", status_code=409)
+    unit = session.get(ScmUnidadFisicaKg, existence.unidad_fisica_kg_id)
+    if unit is None:
+        raise ScmServiceError("KG_IDENTITY_MISSING", "La manga no tiene una identidad KG vigente.", status_code=409)
+    if actor is not None:
+        _scope_unit(session, actor, unit)
+    if unit.estado == "HISTORICA":
+        raise ScmServiceError("KG_UNIT_HISTORICAL", "La etiqueta apunta a una identidad KG histórica; usa la identidad vigente.", status_code=409)
+    return unit
+
+
+def _assert_current_unit_label(session, unit):
+    """Reject a typed/barcode alias when its current KG label is invalid."""
+    label = session.scalar(
+        select(ScmEtiquetaUnidadKg)
+        .where(ScmEtiquetaUnidadKg.unidad_id == unit.id)
+        .order_by(ScmEtiquetaUnidadKg.version.desc(), ScmEtiquetaUnidadKg.id.desc())
+    )
+    if label is not None and label.estado == "INVALIDADA":
+        raise ScmServiceError("KG_LABEL_NOT_PRINTABLE", "La etiqueta KG está invalidada.", status_code=409)
+    return unit
+
+
 def _unit_by_code(session, code, *, actor=None):
     value = str(code or "").strip()
     # The station may scan either the unit code/public id or the compact
@@ -254,7 +306,20 @@ def _unit_by_code(session, code, *, actor=None):
     query = select(ScmUnidadFisicaKg).where(
         or_(ScmUnidadFisicaKg.codigo == value, ScmUnidadFisicaKg.public_id == public_id) if public_id else ScmUnidadFisicaKg.codigo == value
     )
-    return session.scalar(query)
+    unit = session.scalar(query)
+    if unit is not None:
+        _assert_current_unit_label(session, unit)
+        # Typed KG-OF and plain OF barcodes are aliases of the same manga
+        # identity.  Validate their current PREPESAJE state before exposing
+        # the unit so a stale barcode cannot bypass an invalidated QR.
+        manga_code = value[3:] if value.upper().startswith("KG-") else value
+        if _PLAIN_MANGA_CODE.fullmatch(manga_code):
+            resolved = _resolve_plain_manga_unit(session, manga_code, actor=actor)
+            return resolved or unit
+        return unit
+    if _PLAIN_MANGA_CODE.fullmatch(value):
+        return _resolve_plain_manga_unit(session, value, actor=actor)
+    return None
 
 
 def _active_reservation(session, unit_id):

@@ -16,6 +16,10 @@ from app.models.scm_ot import (
     ScmTrabajoImpresionManga,
 )
 from app.models.scm_production_orders import ScmOrdenOperacion, ScmOrdenOperacionSalida
+from app.models.scm_auditoria import ScmOperacion
+from app.models.scm_inventory_kg import ScmEtiquetaUnidadKg, ScmUnidadFisicaKg
+from app.models.scm_mesa_inventory import ScmMesaInventarioManga
+from app.models.scm_mesa_returns import ScmMesaRetornoUnion
 from app.models.trabajador import Trabajador
 from app.services.scm_service_support import ScmServiceError
 from app.services.scm_weighing_service import resolve_manga_web_ficha
@@ -109,6 +113,90 @@ def test_web_ficha_accepts_manga_code_with_inventory_count_read_capability(app):
         assert "historial" not in payload
         assert "trabajadores" not in payload
         assert seeded["full"].id != actor.id
+
+
+def test_web_ficha_projects_mesa_inventory_and_union_as_read_only_kg_identity(app):
+    """Mesa identities use the same read contract without production actions."""
+    from tests.scm.test_scm_kg_custody import _grant_capabilities
+
+    with app.app_context():
+        actor = Trabajador(codigo="FICHA-MESA", nombres="Ficha", apellidos="Mesa", activo=True)
+        db.session.add(actor)
+        db.session.flush()
+        _grant_capabilities(actor, ("INVENTARIO_CONTEO_C66",))
+        article = ScmArticulo(
+            codigo="PC-FICHA-MESA", nombre="Pieza Mesa ficha", clase="PIEZA_COLOR", unidad_inventario="KG",
+        )
+        db.session.add(article)
+        db.session.flush()
+        unit = ScmUnidadFisicaKg(
+            public_id=uuid4(), codigo="INV-MESA-FICHA-001", articulo_scm_id=article.id,
+            estado="ACTIVA", estado_logistico="RECIBIDA_ALMACEN", estado_calidad="SIN_CONTROL",
+            kg_verificados="6.200",
+        )
+        db.session.add(unit)
+        db.session.flush()
+        shadow = ScmMesaInventarioManga(
+            codigo=unit.codigo, unidad_fisica_id=unit.id, articulo_id=article.id,
+            estado="DISPONIBLE", neto_kg="6.200",
+        )
+        operation = ScmOperacion(
+            operation_id=uuid4(), endpoint="test", actor_id=actor.id,
+            request_sha256="1" * 64,
+        )
+        union = ScmMesaRetornoUnion(
+            codigo="UNION-FICHA-001", articulo_scm_id=article.id, pieza_color_sku=None,
+            color=None, estado="PENDIENTE_PESAJE", unidad_fisica_id=unit.id,
+            actor_id=actor.id, operation_id=operation.operation_id,
+        )
+        db.session.add_all([shadow, operation, union])
+        db.session.flush()
+        label = ScmEtiquetaUnidadKg(
+            public_id=uuid4(), unidad_id=unit.id, version=1, estado="IMPRESA",
+            payload_json={}, payload_hash="2" * 64,
+        )
+        db.session.add(label)
+        db.session.commit()
+
+        for entrada in (
+            shadow.codigo,
+            union.codigo,
+            '{"v":1,"label_id":"%s"}' % label.public_id,
+        ):
+            ficha = resolve_manga_web_ficha(db.session, actor_id=actor.id, entrada=entrada)
+            assert ficha["pesaje"]["origen"] == "MESA"
+            assert ficha["pesaje"]["peso_neto_kg"] == "6.200"
+            assert ficha["inventario_kg"]["unidad_estado_logistico"] == "RECIBIDA_ALMACEN"
+            assert ficha["acciones"] == {}
+            assert ficha["manga"]["codigo"] in {shadow.codigo, union.codigo}
+
+
+def test_kg_outgoing_accepts_plain_of_code_only_when_current_prepesaje_is_valid(app):
+    from tests.scm.test_scm_kg_production import _auto_final_kg_fixture, _grant_capabilities
+    from app.models.scm_ot import ScmEtiquetaManga
+    from app.services.scm_kg_custody_service import resolve_kg_outgoing
+
+    with app.app_context():
+        creator, _approver, manga, _station, prelabel, _weighed = _auto_final_kg_fixture(
+            app, station_code="FICHA-PLAIN-OF"
+        )
+        _grant_capabilities(creator, ("PICKING_PREPARAR", "PICKING_DESPACHAR"))
+        db.session.commit()
+        plain = resolve_kg_outgoing(db.session, actor_id=creator.id, code=manga.codigo)
+        qr = resolve_kg_outgoing(
+            db.session,
+            actor_id=creator.id,
+            code='{"v":1,"label_id":"%s"}' % prelabel["public_id"],
+        )
+        assert plain["unit"]["id"] == qr["unit"]["id"]
+        label = db.session.query(ScmEtiquetaManga).filter_by(
+            manga_id=manga.id, tipo="PREPESAJE"
+        ).one()
+        label.estado = "INVALIDADA"
+        db.session.commit()
+        with pytest.raises(ScmServiceError) as blocked:
+            resolve_kg_outgoing(db.session, actor_id=creator.id, code=manga.codigo)
+        assert blocked.value.code in {"LABEL_INVALIDATED", "ETIQUETA_INVALIDADA", "KG_LABEL_NOT_PRINTABLE"}
 
 
 def test_web_ficha_rejects_account_without_any_read_capability(app):
