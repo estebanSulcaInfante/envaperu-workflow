@@ -268,6 +268,125 @@ def test_pending_union_revalidates_label_id_before_receiving(app):
         assert invalidated.value.code == "KG_LABEL_NOT_PRINTABLE"
 
 
+def test_http_union_and_receive_state_use_distinct_operation_keys_and_receipt_time(app, client, monkeypatch):
+    import hashlib
+    from uuid import uuid4
+
+    from app import db
+    from app.models.estacion_pesaje import EstacionPesaje
+    from app.models.scm_articulos import ScmArticulo
+    from app.models.scm_auditoria import ScmOperacion
+    from app.models.scm_catalogos import ScmCapacidad
+    from app.models.scm_inventory import ScmUbicacionInventario
+    from app.models.scm_inventory_kg import (
+        ScmReservaUnidadKg, ScmRetiroArmadoKg, ScmRetiroArmadoKgItem,
+        ScmUnidadFisicaKg,
+    )
+    from app.models.scm_inventory_operations import ScmAlmacen, ScmAlmacenTrabajador
+    from app.models.scm_mesa_returns import ScmMesaRetornoRecibo, ScmMesaRetornoUnion
+    from app.models.trabajador import RolOperativo, Trabajador
+
+    token = "mesa-http-return-token"
+    with app.app_context():
+        capability = ScmCapacidad(codigo="RETORNO_RECIBIR", nombre="Retorno Mesa")
+        role = RolOperativo(codigo=f"MESA-{uuid4().hex[:8]}", nombre="Mesa")
+        role.capacidades.append(capability)
+        actor = Trabajador(codigo="ESTACION-2", nombres="Mesa", apellidos="Dos", activo=True)
+        actor.roles.append(role)
+        article = ScmArticulo(
+            codigo=f"PC-HTTP-{uuid4().hex[:8]}".upper(), nombre="Pieza HTTP",
+            clase="PIEZA_COLOR", unidad_inventario="KG",
+        )
+        warehouse = ScmAlmacen(codigo=f"WH-HTTP-{uuid4().hex[:8]}".upper(), nombre="Produccion", tipo="PIEZAS_WIP")
+        location = ScmUbicacionInventario(
+            codigo="PRODUCCION_KG", nombre="Produccion KG", almacen=warehouse, tipo="POSICION",
+        )
+        station = EstacionPesaje(
+            station_id=str(uuid4()), codigo="MESA-ESTACION-2", nombre="Mesa", ubicacion="Mesa",
+            token_hash=hashlib.sha256(token.encode()).hexdigest(),
+        )
+        db.session.add_all([capability, role, actor, article, warehouse, location, station])
+        db.session.flush()
+        db.session.add(ScmAlmacenTrabajador(
+            almacen_id=warehouse.id, trabajador_id=actor.id,
+            clases_articulo_json=["PIEZA_COLOR"], asignado_por_id=actor.id,
+        ))
+        units = []
+        for index in (1, 2):
+            unit = ScmUnidadFisicaKg(
+                public_id=uuid4(), codigo=f"HTTP-SOURCE-{index}", articulo_scm_id=article.id,
+                estado="ACTIVA", estado_logistico="RETIRADA_ARMADO", estado_calidad="SIN_CONTROL",
+                kg_entregado=2, almacen_responsable_id=warehouse.id,
+            )
+            db.session.add(unit)
+            db.session.flush()
+            unit.unidad_raiz_id = unit.id
+            withdrawal_op = ScmOperacion(
+                operation_id=uuid4(), endpoint=f"http-fixture-{index}", actor_id=actor.id,
+                request_sha256=str(index) * 64, response_json={}, estado_http=201,
+            )
+            db.session.add(withdrawal_op)
+            db.session.flush()
+            withdrawal = ScmRetiroArmadoKg(
+                codigo=f"HTTP-RET-{index}", actor_id=actor.id,
+                almacen_responsable_id=warehouse.id, operation_id=withdrawal_op.operation_id,
+            )
+            db.session.add(withdrawal)
+            db.session.flush()
+            reservation = ScmReservaUnidadKg(
+                unidad_id=unit.id, cantidad_snapshot_kg=2, estado="RETIRADA",
+                actor_id=actor.id, operation_id=withdrawal_op.operation_id,
+            )
+            db.session.add(reservation)
+            db.session.flush()
+            db.session.add(ScmRetiroArmadoKgItem(
+                retiro_id=withdrawal.id, unidad_id=unit.id,
+                reserva_id=reservation.id, neto_entregado_kg=2,
+            ))
+            units.append(unit)
+        db.session.commit()
+
+    monkeypatch.setenv("SCM_MESA_RETORNOS_HABILITADOS", "1")
+    headers = {"Authorization": f"Bearer {token}"}
+    union_key = uuid4()
+    headers["Idempotency-Key"] = str(union_key)
+    union_response = client.post(
+        "/api/integration/v1/mesa/unions", headers=headers,
+        json={"origenes": ["HTTP-SOURCE-1", "HTTP-SOURCE-2"]},
+    )
+    assert union_response.status_code == 201
+    pending = union_response.get_json()
+    assert pending["union_operation_id"] == str(union_key)
+
+    receive_key = uuid4()
+    headers["Idempotency-Key"] = str(receive_key)
+    receive_response = client.post(
+        "/api/integration/v1/mesa/receive", headers=headers,
+        json={
+            "codigo": pending["codigo"],
+            "captura": {
+                "token": "http-receive-capture", "codigo": pending["codigo"],
+                "kg": "3.000", "base": "NT", "captured_at": "2026-11-28T22:00:00Z",
+            },
+        },
+    )
+    assert receive_response.status_code == 201
+    received = receive_response.get_json()
+    assert received["operation_id"] == str(receive_key)
+    assert receive_key != union_key
+
+    with app.app_context():
+        receipt = db.session.query(ScmMesaRetornoRecibo).one()
+        union = db.session.get(ScmMesaRetornoUnion, receipt.union_id)
+        state_response = client.get("/api/integration/v1/mesa/state", headers={"Authorization": f"Bearer {token}"})
+        assert state_response.status_code == 200
+        state_receipt = state_response.get_json()["receipts"][0]
+        assert state_receipt["operation_id"] == str(receipt.operation_id) == str(receive_key)
+        receipt_at = receipt.created_at.replace(tzinfo=timezone.utc) if receipt.created_at.tzinfo is None else receipt.created_at.astimezone(timezone.utc)
+        assert state_receipt["created_at"] == receipt_at.isoformat()
+        assert receipt.created_at != union.created_at
+
+
 def test_confirmed_receive_operation_replays_even_after_source_state_changes(app):
     from uuid import uuid4
 

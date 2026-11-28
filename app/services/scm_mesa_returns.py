@@ -517,12 +517,20 @@ def vista_state(session, actor_id):
         selectinload(ScmMesaRetornoUnion.origenes).selectinload(ScmMesaRetornoOrigen.unidad_fisica),
     ).order_by(ScmMesaRetornoUnion.created_at.desc(), ScmMesaRetornoUnion.ciclo.desc())).all()
     received_unions = [item for item in all_unions if item.estado == "RECIBIDA"]
+    receipt_by_union_id = {}
+    if received_unions:
+        receipt_rows = session.scalars(select(ScmMesaRetornoRecibo).where(
+            ScmMesaRetornoRecibo.union_id.in_([item.id for item in received_unions]),
+        ).order_by(ScmMesaRetornoRecibo.union_id, ScmMesaRetornoRecibo.created_at.desc())).all()
+        for receipt in receipt_rows:
+            receipt_by_union_id.setdefault(receipt.union_id, receipt)
     receipts = [{"code": item.codigo, "codigo": item.codigo, "cycle_id": item.ciclo,
                  "net_kg": _fmt(item.neto_kg),
-                 "created_at": _iso(item.created_at), "id": str(item.id),
-                 "operation_id": str(item.operation_id),
+                 "created_at": _iso(receipt_by_union_id[item.id].created_at), "id": str(item.id),
+                 "receipt_id": str(receipt_by_union_id[item.id].id),
+                 "operation_id": str(receipt_by_union_id[item.id].operation_id),
                  "origins": [row.unidad_fisica.codigo if row.unidad_fisica else str(row.unidad_fisica_id) for row in item.origenes]}
-                for item in received_unions]
+                for item in received_unions if item.id in receipt_by_union_id]
     pending_unions = [item for item in all_unions if item.estado != "RECIBIDA"]
     pending = [_union_payload(item) for item in pending_unions]
     for item in pending_unions:
