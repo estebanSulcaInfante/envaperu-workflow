@@ -381,6 +381,9 @@ def test_http_union_and_receive_state_use_distinct_operation_keys_and_receipt_ti
         state_response = client.get("/api/integration/v1/mesa/state", headers={"Authorization": f"Bearer {token}"})
         assert state_response.status_code == 200
         state_receipt = state_response.get_json()["receipts"][0]
+        assert pending["codigo"] in state_receipt["aliases"]
+        sticker = client.get(f"/api/integration/v1/mesa/retornos/etiqueta/{pending['codigo']}", headers=headers)
+        assert sticker.get_json()["qr_value"] in state_receipt["aliases"]
         assert state_receipt["operation_id"] == str(receipt.operation_id) == str(receive_key)
         receipt_at = receipt.created_at.replace(tzinfo=timezone.utc) if receipt.created_at.tzinfo is None else receipt.created_at.astimezone(timezone.utc)
         assert state_receipt["created_at"] == receipt_at.isoformat()

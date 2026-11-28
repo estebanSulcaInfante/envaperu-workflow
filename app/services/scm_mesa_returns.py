@@ -469,10 +469,19 @@ def vista_state(session, actor_id):
         ).order_by(ScmRetiroArmadoKgItem.unidad_id, ScmRetiroArmadoKg.created_at.desc(), ScmRetiroArmadoKg.id.desc())).all()
         for item in items:
             latest_items.setdefault(item.unidad_id, item)
+    all_unions = session.scalars(select(ScmMesaRetornoUnion).options(
+        selectinload(ScmMesaRetornoUnion.articulo)
+        .selectinload(ScmArticulo.pieza_color)
+        .selectinload(ScmArticuloPiezaColor.pieza_color)
+        .selectinload(PiezaColor.color_produccion_rel),
+        selectinload(ScmMesaRetornoUnion.unidad_fisica),
+        selectinload(ScmMesaRetornoUnion.origenes).selectinload(ScmMesaRetornoOrigen.unidad_fisica),
+    ).order_by(ScmMesaRetornoUnion.created_at.desc(), ScmMesaRetornoUnion.ciclo.desc())).all()
+    label_unit_ids = set(unit_ids).union(item.unidad_fisica_id for item in all_unions)
     original_existence = {}
-    if unit_ids:
+    if label_unit_ids:
         existences = session.scalars(select(ScmExistenciaMangaKg).where(
-            ScmExistenciaMangaKg.unidad_fisica_kg_id.in_(unit_ids),
+            ScmExistenciaMangaKg.unidad_fisica_kg_id.in_(label_unit_ids),
             ScmExistenciaMangaKg.estado_logistico != "REVERSADA",
         ).options(
             selectinload(ScmExistenciaMangaKg.manga).selectinload(ScmManga.lote_articulo),
@@ -482,8 +491,14 @@ def vista_state(session, actor_id):
                    ScmExistenciaMangaKg.recibida_at.asc())).all()
         for existence in existences:
             original_existence.setdefault(existence.unidad_fisica_kg_id, existence)
-    aliases = _aliases_by_unit(session, unit_ids)
+    aliases = _aliases_by_unit(session, label_unit_ids)
     manga_aliases = _manga_aliases_by_id(session, [item.manga_id for item in original_existence.values() if item.manga_id is not None])
+
+    def scan_codes(unit_id, code):
+        existence = original_existence.get(unit_id)
+        original_codes = manga_aliases.get(existence.manga_id, []) if existence else []
+        return list(dict.fromkeys([code, *original_codes, *aliases.get(unit_id, [])]))
+
     units = []
     for unit in sorted(live_units, key=lambda value: value.codigo):
         item = latest_items.get(unit.id)
@@ -498,24 +513,14 @@ def vista_state(session, actor_id):
         ot = getattr(manga, "ot", None) if manga is not None else None
         ot_date = getattr(ot, "fecha", None)
         ot_date = ot_date.isoformat() if ot_date is not None else None
-        current_aliases = manga_aliases.get(manga.id, []) if manga is not None else []
-        current_aliases.extend(aliases.get(unit.id, []))
         units.append({"code": unit.codigo, "codigo": unit.codigo, "codigo_humano": unit.codigo,
-                      "aliases": list(dict.fromkeys([unit.codigo, *current_aliases])), "cycle_id": str(item.retiro_id),
+                      "aliases": scan_codes(unit.id, unit.codigo), "cycle_id": str(item.retiro_id),
                       "unidad_id": str(unit.id), "articulo_id": unit.articulo_scm_id,
                       "piece": article.nombre, "pieza": article.nombre, "pieza_codigo": piece_sku, "color": color,
                       "color_hex": color_hex,
                       "lot": lote, "status": "available", "estado": "DISPONIBLE", "origins": [],
                       "ot_date": ot_date, "ot_shift": getattr(ot, "turno", None),
                       "kg_pendiente": f"{Decimal(item.neto_entregado_kg):.3f}", "retiro_id": str(item.retiro_id)})
-    all_unions = session.scalars(select(ScmMesaRetornoUnion).options(
-        selectinload(ScmMesaRetornoUnion.articulo)
-        .selectinload(ScmArticulo.pieza_color)
-        .selectinload(ScmArticuloPiezaColor.pieza_color)
-        .selectinload(PiezaColor.color_produccion_rel),
-        selectinload(ScmMesaRetornoUnion.unidad_fisica),
-        selectinload(ScmMesaRetornoUnion.origenes).selectinload(ScmMesaRetornoOrigen.unidad_fisica),
-    ).order_by(ScmMesaRetornoUnion.created_at.desc(), ScmMesaRetornoUnion.ciclo.desc())).all()
     received_unions = [item for item in all_unions if item.estado == "RECIBIDA"]
     receipt_by_union_id = {}
     if received_unions:
@@ -525,6 +530,9 @@ def vista_state(session, actor_id):
         for receipt in receipt_rows:
             receipt_by_union_id.setdefault(receipt.union_id, receipt)
     receipts = [{"code": item.codigo, "codigo": item.codigo, "cycle_id": item.ciclo,
+                 "aliases": scan_codes(item.unidad_fisica_id, item.codigo),
+                 "piece": item.articulo.nombre if item.articulo else None, "color": item.color,
+                 "color_hex": _article_color_hex(item.articulo, item.color),
                  "net_kg": _fmt(item.neto_kg),
                  "created_at": _iso(receipt_by_union_id[item.id].created_at), "id": str(item.id),
                  "receipt_id": str(receipt_by_union_id[item.id].id),
@@ -536,7 +544,7 @@ def vista_state(session, actor_id):
     for item in pending_unions:
         first_origin = item.origenes[0] if item.origenes else None
         units.append({"code": item.codigo, "codigo": item.codigo, "codigo_humano": item.codigo,
-                      "aliases": _unit_aliases(session, item.unidad_fisica), "cycle_id": str(item.id),
+                      "aliases": scan_codes(item.unidad_fisica_id, item.codigo), "cycle_id": str(item.id),
                       "piece": item.articulo.nombre if item.articulo else None,
                       "pieza": item.articulo.nombre if item.articulo else None, "pieza_codigo": item.pieza_color_sku,
                       "color": item.color, "color_hex": _article_color_hex(item.articulo, item.color),
