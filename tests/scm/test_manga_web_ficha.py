@@ -170,6 +170,34 @@ def test_web_ficha_projects_mesa_inventory_and_union_as_read_only_kg_identity(ap
             assert ficha["acciones"] == {}
             assert ficha["manga"]["codigo"] in {shadow.codigo, union.codigo}
 
+        # A later partial return updates the canonical unit, not the old Mesa
+        # shadow/union snapshot.  Bars and the current KG QR stay equivalent.
+        unit.kg_verificados = "2.500"
+        unit.estado_logistico = "RECIBIDA_ALMACEN"
+        db.session.commit()
+        after_bar = resolve_manga_web_ficha(db.session, actor_id=actor.id, entrada=shadow.codigo)
+        after_qr = resolve_manga_web_ficha(
+            db.session, actor_id=actor.id,
+            entrada='{"v":1,"label_id":"%s"}' % label.public_id,
+        )
+        assert after_bar["manga"] == after_qr["manga"]
+        assert after_bar["inventario_kg"] == after_qr["inventario_kg"]
+        assert after_bar["pesaje"]["peso_neto_kg"] == "2.500"
+
+        # Once the canonical identity is historical/reversed, the old
+        # positive snapshot is not projected as current stock.
+        unit.estado = "HISTORICA"
+        unit.estado_logistico = "REVERSADA"
+        db.session.commit()
+        historical_bar = resolve_manga_web_ficha(db.session, actor_id=actor.id, entrada=shadow.codigo)
+        historical_qr = resolve_manga_web_ficha(
+            db.session, actor_id=actor.id,
+            entrada='{"v":1,"label_id":"%s"}' % label.public_id,
+        )
+        assert historical_bar["manga"] == historical_qr["manga"]
+        assert historical_bar["pesaje"]["peso_neto_kg"] is None
+        assert historical_bar["inventario_kg"]["unidad_estado_logistico"] == "REVERSADA"
+
 
 def test_kg_outgoing_accepts_plain_of_code_only_when_current_prepesaje_is_valid(app):
     from tests.scm.test_scm_kg_production import _auto_final_kg_fixture, _grant_capabilities

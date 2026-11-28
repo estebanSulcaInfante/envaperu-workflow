@@ -911,6 +911,7 @@ def _resolve_mesa_web_ficha(session, *, actor, raw):
     source_row = None
     source_kind = None
     label_id = None
+    scanned_label = None
     if raw.startswith("{"):
         try:
             payload = json.loads(raw)
@@ -919,8 +920,8 @@ def _resolve_mesa_web_ficha(session, *, actor, raw):
             return None
         if label_id is None:
             return None
-        label = session.scalar(select(ScmEtiquetaUnidadKg).where(ScmEtiquetaUnidadKg.public_id == label_id))
-        if label is None:
+        scanned_label = session.scalar(select(ScmEtiquetaUnidadKg).where(ScmEtiquetaUnidadKg.public_id == label_id))
+        if scanned_label is None:
             return None
         # Custody's parser enforces current-version and printable-state rules.
         from app.services.scm_kg_custody_service import _unit_by_code as custody_resolver
@@ -966,32 +967,54 @@ def _resolve_mesa_web_ficha(session, *, actor, raw):
     _assert_current_unit_label(session, unit)
     _scope_unit(session, actor, unit)
 
-    active_kg = session.scalar(
-        select(ScmExistenciaMangaKg)
+    # A production-linked receipt wins over any historical Mesa shadow.  This
+    # keeps production OF/OT/M and its QR on the production Ficha contract.
+    production_receipt = session.scalar(
+        select(ScmExistenciaMangaKg.id)
         .where(
             ScmExistenciaMangaKg.unidad_fisica_kg_id == unit.id,
+            ScmExistenciaMangaKg.manga_id.is_not(None),
             ScmExistenciaMangaKg.estado_logistico != "REVERSADA",
         )
-        .order_by(ScmExistenciaMangaKg.recibida_at.desc())
+        .limit(1)
     )
-    # A current receipt (including a partial return) supersedes the original
-    # Mesa shadow/union snapshot.  Fall back to the source snapshot only when
-    # no active canonical receipt exists yet.
-    net = active_kg.cantidad_fisica_kg if active_kg is not None else None
-    if net is None and source_row is not None:
-        net = getattr(source_row, "neto_kg", None)
-    if net is None:
-        net = unit.kg_verificados
+    if production_receipt is not None:
+        return None
+
+    current_receipt = None
+    if unit.recepcion_vigente_id is not None:
+        current_receipt = session.scalar(
+            select(ScmExistenciaMangaKg).where(
+                ScmExistenciaMangaKg.id == unit.recepcion_vigente_id,
+                ScmExistenciaMangaKg.estado_logistico != "REVERSADA",
+            )
+        )
+    current_label = session.scalar(
+        select(ScmEtiquetaUnidadKg)
+        .where(ScmEtiquetaUnidadKg.unidad_id == unit.id)
+        .order_by(ScmEtiquetaUnidadKg.version.desc(), ScmEtiquetaUnidadKg.id.desc())
+    )
+
+    # The unit is the canonical source.  Mesa shadows/unions may retain the
+    # historical weight, but a consumed/reversed identity must project NULL.
+    net = None
+    if unit.estado == "ACTIVA" and unit.estado_logistico != "REVERSADA":
+        net = (
+            current_receipt.cantidad_fisica_kg
+            if current_receipt is not None
+            else unit.kg_verificados
+        )
+    logistics_state = unit.estado_logistico
+    quality_state = unit.estado_calidad
+    active_kg = current_receipt
     net = format(Decimal(net).quantize(KG_QUANTUM), "f") if net is not None else None
     article = unit.articulo
-    source_piece_sku = getattr(source_row, "pieza_color_sku", None) if source_row is not None else None
-    source_color = getattr(source_row, "color", None) if source_row is not None else None
     piece_sku, color_name, color_identity = _mesa_catalog_identity(
-        article, piece_sku=source_piece_sku, color=source_color
+        article
     )
-    code = getattr(source_row, "codigo", None) if source_row is not None else unit.codigo
-    state = getattr(source_row, "estado", None) if source_row is not None else unit.estado_logistico
-    logistics_state = active_kg.estado_logistico if active_kg is not None else unit.estado_logistico
+    # All Mesa aliases and the current KG QR expose one canonical code.
+    code = unit.codigo
+    state = unit.estado_logistico
     return {
         "entrada": {
             "tipo": "QR_KG" if label_id is not None else "MESA_CODE",
@@ -1007,14 +1030,18 @@ def _resolve_mesa_web_ficha(session, *, actor, raw):
             "color_identidad": color_identity, "tipo_manga": None,
             "cantidad_asignada_un": None,
         },
-        "etiqueta": {"id": str(label_id) if label_id is not None else None, "estado": "IMPRESA" if label_id is not None else None, "sustituida": False},
+        "etiqueta": {
+            "id": str(current_label.public_id) if current_label is not None else None,
+            "estado": current_label.estado if current_label is not None else None,
+            "sustituida": False,
+        },
         "pesaje": {
             "estado": state, "final_vigente": False, "origen": source_kind,
             "peso_neto_kg": net, "ultimo_control_neto_kg": None,
         },
         "inventario_kg": {
             "estado_logistico": active_kg.estado_logistico if active_kg is not None else unit.estado_logistico,
-            "estado_calidad": active_kg.estado_calidad if active_kg is not None else unit.estado_calidad,
+            "estado_calidad": quality_state,
             "unidad_estado_logistico": logistics_state, "unidad_id": str(unit.public_id),
         },
         "estado_produccion": {
