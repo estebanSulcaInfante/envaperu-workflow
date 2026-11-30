@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 from uuid import UUID
 
 from flask import Blueprint, jsonify, request, send_file
@@ -595,6 +596,20 @@ def inventario_explorador():
         limit=request.args.get("limite", 25),
         cursor=request.args.get("cursor"),
     ))
+
+
+@scm_bp.get("/inventario/kardex-piezas/exportar")
+def inventario_kardex_piezas_exportar():
+    from app.services.scm_kg_export_service import XLSX_MIMETYPE, generate_kg_kardex_xlsx
+
+    workbook = generate_kg_kardex_xlsx(db.session, actor_id=_actor_id())
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M")
+    return send_file(
+        workbook,
+        mimetype=XLSX_MIMETYPE,
+        as_attachment=True,
+        download_name=f"kardex-piezas-wip-{timestamp}.xlsx",
+    )
 
 
 @scm_bp.get("/inventario/movimientos")

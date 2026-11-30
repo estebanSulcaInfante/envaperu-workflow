@@ -6,7 +6,8 @@ import os
 from datetime import datetime, timezone
 from decimal import Decimal
 
-from sqlalchemy import and_, false, func, or_, select
+from sqlalchemy import String, and_, cast, false, func, or_, select
+from sqlalchemy.orm import aliased
 from sqlalchemy.orm import contains_eager
 
 from app.models.scm_articulos import (
@@ -18,9 +19,21 @@ from app.models.scm_inventory import ScmSaldoInventario, ScmUnidadLogisticaInven
 from app.models.scm_inventory_kg import (
     ScmExistenciaMangaKg,
     ScmMovimientoInventarioKg,
+    ScmRetiroArmadoKgItem,
     ScmSaldoInventarioKg,
+    ScmUnidadFisicaKg,
 )
-from app.models.scm_ot import ScmCorreccionPesajeManga
+from app.models.molde import Molde, MoldePieza, Pieza
+from app.models.producto import ColorBase, ColorProduccion, FamiliaColor, PiezaColor
+from app.models.scm_articulos import ScmArticuloPiezaColor
+from app.models.scm_ot import (
+    ScmControlPesoManga,
+    ScmCorreccionPesajeManga,
+    ScmManga,
+    ScmPesajeManga,
+    ScmTrabajoColor,
+    ScmTrabajoOt,
+)
 from app.services.scm_service_support import (
     ScmServiceError,
     acquire_kg_productive_write_lock,
@@ -185,7 +198,7 @@ def kg_balance_payload(balance):
     return balance.to_dict()
 
 
-def kg_movement_payload(movement):
+def kg_movement_payload(movement, metadata=None):
     payload = movement.to_dict()
     payload.update({
         "articulo_scm_id": movement.saldo.articulo_scm_id,
@@ -193,7 +206,262 @@ def kg_movement_payload(movement):
         "articulo_nombre": movement.saldo.articulo.nombre,
         "ubicacion_codigo": movement.saldo.ubicacion.codigo,
     })
+    if metadata:
+        payload.update(metadata)
     return payload
+
+
+def _kg_catalog_metadata(session, article_ids):
+    """Bulk-load the normalized piece/color catalog for KG articles.
+
+    A piece can legitimately have several colors and several compatible
+    molds.  The sets are retained so callers can expose a value only when it
+    is unambiguous; a catalog name is never parsed from an article label.
+    """
+    article_ids = {int(value) for value in article_ids if value is not None}
+    if not article_ids:
+        return {}
+    rows = session.execute(
+        select(
+            ScmArticuloPiezaColor.articulo_id,
+            Pieza.id.label("piece_id"), Pieza.codigo.label("piece_code"), Pieza.nombre.label("piece_name"),
+            ColorBase.nombre.label("base_name"), FamiliaColor.nombre.label("family_name"),
+            ColorProduccion.hex_referencia.label("color_hex"),
+            Molde.nombre.label("mold_name"),
+        )
+        .select_from(ScmArticuloPiezaColor)
+        .join(PiezaColor, PiezaColor.sku == ScmArticuloPiezaColor.pieza_color_sku)
+        .outerjoin(Pieza, Pieza.id == PiezaColor.pieza_id)
+        .outerjoin(ColorProduccion, ColorProduccion.id == PiezaColor.color_produccion_id)
+        .outerjoin(ColorBase, ColorBase.id == ColorProduccion.color_base_id)
+        .outerjoin(FamiliaColor, FamiliaColor.id == ColorProduccion.familia_color_id)
+        .outerjoin(
+            MoldePieza,
+            and_(MoldePieza.pieza_id == Pieza.id, MoldePieza.activo.is_(True)),
+        )
+        .outerjoin(Molde, and_(Molde.codigo == MoldePieza.molde_id, Molde.activo.is_(True)))
+        .where(ScmArticuloPiezaColor.articulo_id.in_(article_ids))
+    ).mappings()
+    metadata = {}
+    for row in rows:
+        value = metadata.setdefault(row["articulo_id"], {
+            "piece_ids": set(), "piece_codes": set(), "piece_names": set(), "colors": set(), "molds": set(),
+        })
+        if row["piece_id"] is not None:
+            value["piece_ids"].add(row["piece_id"])
+            if row["piece_code"]:
+                value["piece_codes"].add(row["piece_code"])
+            if row["piece_name"]:
+                value["piece_names"].add(row["piece_name"])
+        color_name = " ".join(
+            part for part in (row["base_name"], row["family_name"]) if part
+        ).strip()
+        if color_name:
+            value["colors"].add((color_name, row["color_hex"]))
+        if row["mold_name"]:
+            value["molds"].add(row["mold_name"])
+    return metadata
+
+
+def _kg_actual_metadata(session, balance_ids):
+    """Bulk-load production snapshots that can identify a physical balance."""
+    balance_ids = {value for value in balance_ids if value is not None}
+    if not balance_ids:
+        return {}
+    rows = session.execute(
+        select(
+            ScmExistenciaMangaKg.saldo_id,
+            ScmTrabajoColor.molde_codigo_snapshot,
+            ScmTrabajoColor.color_nombre_snapshot,
+            Molde.nombre.label("mold_name"),
+            ColorProduccion.hex_referencia.label("color_hex"),
+        )
+        .select_from(ScmExistenciaMangaKg)
+        .join(ScmManga, ScmManga.id == ScmExistenciaMangaKg.manga_id)
+        .join(ScmTrabajoOt, ScmTrabajoOt.id == ScmManga.trabajo_ot_id)
+        .join(ScmTrabajoColor, ScmTrabajoColor.trabajo_ot_id == ScmTrabajoOt.id)
+        .outerjoin(Molde, Molde.codigo == ScmTrabajoColor.molde_codigo_snapshot)
+        .outerjoin(ColorProduccion, ColorProduccion.id == ScmTrabajoColor.color_id_snapshot)
+        .where(
+            ScmExistenciaMangaKg.saldo_id.in_(balance_ids),
+            ScmExistenciaMangaKg.estado_logistico != "REVERSADA",
+        )
+    ).mappings()
+    metadata = {}
+    for row in rows:
+        value = metadata.setdefault(row["saldo_id"], {"colors": set(), "molds": set()})
+        mold_name = row["mold_name"] or row["molde_codigo_snapshot"]
+        if mold_name:
+            value["molds"].add(mold_name)
+        if row["color_nombre_snapshot"]:
+            value["colors"].add((row["color_nombre_snapshot"], row["color_hex"]))
+    return metadata
+
+
+def _kg_movement_actual_metadata(session, movement_ids):
+    """Resolve snapshots attached to each movement or its referenced manga."""
+    movement_ids = {value for value in movement_ids if value is not None}
+    if not movement_ids:
+        return {}
+    movement = ScmMovimientoInventarioKg
+    unit_existence = aliased(ScmExistenciaMangaKg)
+    rows = session.execute(
+        select(
+            movement.id.label("movement_id"),
+            ScmTrabajoColor.molde_codigo_snapshot,
+            ScmTrabajoColor.color_nombre_snapshot,
+            Molde.nombre.label("mold_name"),
+            ColorProduccion.hex_referencia.label("color_hex"),
+        )
+        .select_from(movement)
+        .outerjoin(
+            ScmExistenciaMangaKg,
+            ScmExistenciaMangaKg.movimiento_ingreso_id == movement.id,
+        )
+        .outerjoin(ScmRetiroArmadoKgItem, ScmRetiroArmadoKgItem.movimiento_id == movement.id)
+        .outerjoin(ScmUnidadFisicaKg, or_(
+            ScmUnidadFisicaKg.id == ScmRetiroArmadoKgItem.unidad_id,
+            and_(
+                movement.referencia_tipo == "RETIRO_ARMADO_KG",
+                cast(ScmUnidadFisicaKg.id, String) == movement.referencia_id,
+            ),
+        ))
+        .outerjoin(unit_existence, unit_existence.id == ScmUnidadFisicaKg.existencia_manga_kg_id)
+        .outerjoin(
+            ScmPesajeManga,
+            and_(
+                movement.referencia_tipo == "PESAJE_MANGA",
+                cast(ScmPesajeManga.public_id, String) == movement.referencia_id,
+            ),
+        )
+        .outerjoin(
+            ScmControlPesoManga,
+            and_(
+                movement.referencia_tipo == "CONTROL_PESO_MANGA",
+                cast(ScmControlPesoManga.public_id, String) == movement.referencia_id,
+            ),
+        )
+        .outerjoin(
+            ScmManga,
+            or_(
+                ScmManga.id == ScmExistenciaMangaKg.manga_id,
+                ScmManga.id == unit_existence.manga_id,
+                and_(
+                    movement.referencia_tipo == "MANGA",
+                    cast(ScmManga.public_id, String) == movement.referencia_id,
+                ),
+                ScmManga.id == ScmPesajeManga.manga_id,
+                ScmManga.id == ScmControlPesoManga.manga_id,
+            ),
+        )
+        .outerjoin(ScmTrabajoOt, ScmTrabajoOt.id == ScmManga.trabajo_ot_id)
+        .outerjoin(ScmTrabajoColor, ScmTrabajoColor.trabajo_ot_id == ScmTrabajoOt.id)
+        .outerjoin(Molde, Molde.codigo == ScmTrabajoColor.molde_codigo_snapshot)
+        .outerjoin(ColorProduccion, ColorProduccion.id == ScmTrabajoColor.color_id_snapshot)
+        .where(movement.id.in_(movement_ids))
+    ).mappings()
+    metadata = {}
+    for row in rows:
+        value = metadata.setdefault(row["movement_id"], {"colors": set(), "molds": set()})
+        mold_name = row["mold_name"] or row["molde_codigo_snapshot"]
+        if mold_name:
+            value["molds"].add(mold_name)
+        if row["color_nombre_snapshot"]:
+            value["colors"].add((row["color_nombre_snapshot"], row["color_hex"]))
+    return metadata
+
+
+def _kg_movement_row_metadata(session, rows):
+    """Enrich movements only with their own/manga snapshots.
+
+    A movement has no safe implied mold from its balance or from the piece
+    catalog.  Missing or multiple snapshots therefore remain null.
+    """
+    rows = list(rows)
+    catalog = _kg_catalog_metadata(session, [row.get("article_id") for row in rows])
+    actual = _kg_movement_actual_metadata(session, [row.get("movement_id") for row in rows])
+    output = {}
+    for row in rows:
+        article_id = row.get("article_id")
+        value = catalog.get(article_id, {})
+        piece_ids = value.get("piece_ids", set())
+        piece_names = value.get("piece_names", set())
+        if row.get("class_name") == CLASE_SUBENSAMBLE_WIP:
+            piece_id = None
+            piece_key = f"WIP:{article_id}"
+            piece_name = row.get("article_name")
+        elif row.get("class_name") == CLASE_PIEZA_COLOR and len(piece_ids) == 1:
+            piece_id = next(iter(piece_ids))
+            piece_key = f"PIEZA:{piece_id}"
+            piece_name = next(iter(piece_names), None)
+        else:
+            piece_id = None
+            piece_key = f"ARTICULO:{article_id}"
+            piece_name = row.get("article_name")
+        actual_value = actual.get(row.get("movement_id"), {})
+        actual_colors = actual_value.get("colors", set())
+        actual_molds = actual_value.get("molds", set())
+        color = next(iter(actual_colors), None) if len(actual_colors) == 1 else None
+        catalog_colors = value.get("colors", set())
+        if color is None and not actual_colors and len(catalog_colors) == 1:
+            color = next(iter(catalog_colors))
+        output[row.get("row_key", row.get("movement_id", article_id))] = {
+            "pieza_id": piece_id,
+            "pieza_clave": piece_key,
+            "pieza_codigo": next(iter(value.get("piece_codes", set())), None) if piece_id is not None else None,
+            "pieza_nombre": piece_name,
+            "molde_nombre": next(iter(actual_molds), None) if len(actual_molds) == 1 else None,
+            "color_nombre": color[0] if color else None,
+            "color_hex": color[1] if color else None,
+        }
+    return output
+
+
+def _kg_row_metadata(session, rows):
+    """Return stable piece/WIP identities for balance-shaped mappings."""
+    rows = list(rows)
+    catalog = _kg_catalog_metadata(session, [row.get("article_id") for row in rows])
+    actual = _kg_actual_metadata(session, [row.get("balance_id") for row in rows])
+    output = {}
+    for row in rows:
+        article_id = row.get("article_id")
+        article_class = row.get("class_name")
+        catalog_value = catalog.get(article_id, {})
+        piece_ids = catalog_value.get("piece_ids", set())
+        piece_names = catalog_value.get("piece_names", set())
+        if article_class == CLASE_SUBENSAMBLE_WIP:
+            piece_id = None
+            piece_key = f"WIP:{article_id}"
+            piece_name = row.get("article_name")
+            color_name = color_hex = mold_name = None
+        elif article_class == CLASE_PIEZA_COLOR and len(piece_ids) == 1:
+            piece_id = next(iter(piece_ids))
+            piece_key = f"PIEZA:{piece_id}"
+            piece_name = next(iter(piece_names), None)
+            actual_value = actual.get(row.get("balance_id"), {})
+            actual_colors = actual_value.get("colors", set())
+            catalog_colors = catalog_value.get("colors", set())
+            actual_molds = actual_value.get("molds", set())
+            chosen_color = next(iter(actual_colors), None) if len(actual_colors) == 1 else None
+            if chosen_color is None and not actual_colors and len(catalog_colors) == 1:
+                chosen_color = next(iter(catalog_colors))
+            color_name, color_hex = chosen_color or (None, None)
+            mold_name = next(iter(actual_molds), None) if len(actual_molds) == 1 else None
+        else:
+            piece_id = None
+            piece_key = f"ARTICULO:{article_id}"
+            piece_name = row.get("article_name")
+            color_name = color_hex = mold_name = None
+        output[row.get("row_key", row.get("balance_id", article_id))] = {
+            "pieza_id": piece_id,
+            "pieza_clave": piece_key,
+            "pieza_codigo": next(iter(catalog_value.get("piece_codes", set())), None) if piece_id is not None else None,
+            "pieza_nombre": piece_name,
+            "molde_nombre": mold_name,
+            "color_nombre": color_name,
+            "color_hex": color_hex,
+        }
+    return output
 
 
 def _scope_filter(scope, article_column):
@@ -273,12 +541,22 @@ def explore_kg_movements(session, *, actor_id, query=None, location=None, sort="
     chronological = movement.created_at.desc() if sort == "RECIENTES" else movement.created_at.asc()
     rows = session.scalars(statement.order_by(chronological, movement.id.asc()).limit(limit + 1)).all()
     visible = rows[:limit]
+    row_metadata = _kg_movement_row_metadata(session, [
+        {
+            "row_key": row.id,
+            "movement_id": row.id,
+            "article_id": row.saldo.articulo_scm_id,
+            "class_name": row.saldo.articulo.clase,
+            "article_name": row.saldo.articulo.nombre,
+        }
+        for row in visible
+    ])
     next_cursor = None
     if len(rows) > limit:
         last = visible[-1]
         next_cursor = _encode_inventory_cursor(ledger=ledger, sort=sort, value=last.created_at.isoformat(), row_id=last.id)
     return {
-        "items": [kg_movement_payload(row) for row in visible],
+        "items": [kg_movement_payload(row, row_metadata.get(row.id)) for row in visible],
         "page": {"total": total, "limit": limit, "has_more": next_cursor is not None, "next_cursor": next_cursor},
         "unidad": "KG", "unidad_inventario": "KG", **_read_metadata(scope),
     }
@@ -367,6 +645,16 @@ def explore_kg_balances(session, *, actor_id, query=None, location=None, warehou
         select(func.count()).select_from(base_from).where(*conditions)
     ) or 0
     visible = rows[:safe_limit]
+    row_metadata = _kg_row_metadata(session, [
+        {
+            "row_key": row["id"],
+            "balance_id": row["id"],
+            "article_id": row["article_id"],
+            "class_name": row["class_name"],
+            "article_name": row["name"],
+        }
+        for row in visible
+    ])
     items = [{
         "id": str(row["id"]), "articulo_scm_id": row["article_id"],
         "articulo": {"codigo": row["code"], "nombre": row["name"], "clase": row["class_name"], "unidad": "KG", "unidad_inventario": "KG"},
@@ -382,6 +670,7 @@ def explore_kg_balances(session, *, actor_id, query=None, location=None, warehou
         "atributo_proceso": row["process_attribute"],
         "unidad": "KG", "unidad_inventario": "KG", "version": row["version"],
         "updated_at": row["updated_at"].isoformat() if row["updated_at"] else None,
+        **row_metadata.get(row["id"], {}),
     } for row in visible]
     next_cursor = None
     if len(rows) > safe_limit and visible:
@@ -432,4 +721,33 @@ def kg_summary_payload(session, *, actor_id, include_locations=False):
     if include_locations:
         locations = source.with_only_columns(location.codigo, location.nombre).distinct().order_by(location.codigo)
         payload["ubicaciones"] = [{"codigo": code, "nombre": name} for code, name in session.execute(locations)]
+        scoped_rows = session.execute(
+            select(
+                balance.id.label("balance_id"),
+                balance.articulo_scm_id.label("article_id"),
+                ScmArticulo.clase.label("class_name"),
+                ScmArticulo.nombre.label("article_name"),
+            )
+            .select_from(balance)
+            .join(location, location.id == balance.ubicacion_id)
+            .join(ScmArticulo, ScmArticulo.id == balance.articulo_scm_id)
+            .where(
+                ScmArticulo.unidad_inventario == "KG",
+                ScmArticulo.clase.in_(KG_CLASSES),
+                *([scoped] if scoped is not None else []),
+            )
+        ).mappings().all()
+        identities = _kg_row_metadata(session, scoped_rows)
+        catalog = {}
+        for row in scoped_rows:
+            identity = identities.get(row["balance_id"], {})
+            key = identity.get("pieza_clave")
+            if key and key not in catalog:
+                catalog[key] = {
+                    "id": key,
+                    "nombre": identity.get("pieza_nombre") or row["article_name"],
+                }
+                if identity.get("pieza_codigo"):
+                    catalog[key]["codigo"] = identity["pieza_codigo"]
+        payload["piezas"] = sorted(catalog.values(), key=lambda item: (item["nombre"], item["id"]))
     return payload
