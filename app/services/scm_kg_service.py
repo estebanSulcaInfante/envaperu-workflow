@@ -399,8 +399,11 @@ def _kg_movement_row_metadata(session, rows):
             piece_key = f"ARTICULO:{article_id}"
             piece_name = row.get("article_name")
         actual_value = actual.get(row.get("movement_id"), {})
-        actual_colors = actual_value.get("colors", set())
-        actual_molds = actual_value.get("molds", set())
+        if row.get("class_name") == CLASE_SUBENSAMBLE_WIP:
+            actual_colors = actual_molds = set()
+        else:
+            actual_colors = actual_value.get("colors", set())
+            actual_molds = actual_value.get("molds", set())
         color = next(iter(actual_colors), None) if len(actual_colors) == 1 else None
         catalog_colors = value.get("colors", set())
         if color is None and not actual_colors and len(catalog_colors) == 1:
