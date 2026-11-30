@@ -397,7 +397,7 @@ def _kg_movement_row_metadata(session, rows):
         else:
             piece_id = None
             piece_key = f"ARTICULO:{article_id}"
-            piece_name = row.get("article_name")
+            piece_name = None if row.get("class_name") == CLASE_PIEZA_COLOR else row.get("article_name")
         actual_value = actual.get(row.get("movement_id"), {})
         if row.get("class_name") == CLASE_SUBENSAMBLE_WIP:
             actual_colors = actual_molds = set()
@@ -437,10 +437,10 @@ def _kg_row_metadata(session, rows):
             piece_key = f"WIP:{article_id}"
             piece_name = row.get("article_name")
             color_name = color_hex = mold_name = None
-        elif article_class == CLASE_PIEZA_COLOR and len(piece_ids) == 1:
-            piece_id = next(iter(piece_ids))
-            piece_key = f"PIEZA:{piece_id}"
-            piece_name = next(iter(piece_names), None)
+        elif article_class == CLASE_PIEZA_COLOR:
+            piece_id = next(iter(piece_ids)) if len(piece_ids) == 1 else None
+            piece_key = f"PIEZA:{piece_id}" if piece_id is not None else f"ARTICULO:{article_id}"
+            piece_name = next(iter(piece_names), None) if piece_id is not None else None
             actual_value = actual.get(row.get("balance_id"), {})
             actual_colors = actual_value.get("colors", set())
             catalog_colors = catalog_value.get("colors", set())

@@ -125,6 +125,45 @@ def test_kardex_enriquece_pieza_color_sin_atribuir_wip(app, client, scm_config):
     assert movement_rows[wip_id]["pieza_id"] is None
 
 
+def test_kardex_legacy_pieza_no_promueve_sku_a_pieza_base(app, client, scm_config):
+    actor_id, _, _, _ = _catalog_fixture(app)
+    from app.models.producto import ColorProduccion, PiezaColor
+    from app.models.scm_articulos import ScmArticulo
+    from app.models.scm_inventory import ScmUbicacionInventario
+    from app.models.scm_inventory_kg import ScmSaldoInventarioKg
+
+    with app.app_context():
+        color = ColorProduccion.query.filter_by(hex_referencia="#AA0011").one()
+        variant = PiezaColor(
+            sku="PC-KARDEX-LEGACY", piezas="Legacy sin maestro",
+            color_produccion_id=color.id, pieza_id=None,
+        )
+        db.session.add(variant)
+        db.session.flush()
+        article = ScmArticulo.query.filter_by(codigo=variant.sku).one()
+        location = ScmUbicacionInventario(codigo="PZ-KARDEX-LEGACY", nombre="Legacy")
+        db.session.add(location)
+        db.session.flush()
+        db.session.add(ScmSaldoInventarioKg(
+            articulo_scm_id=article.id, ubicacion_id=location.id,
+            cantidad_fisica_kg=2,
+        ))
+        db.session.commit()
+        legacy_article_id = article.id
+
+    response = client.get(
+        "/api/scm/v1/inventario/explorador",
+        headers=_headers(actor_id),
+        query_string={"kardex": "PIEZAS_WIP", "unidad": "KG"},
+    )
+    assert response.status_code == 200
+    legacy = next(row for row in response.get_json()["items"] if row["articulo_scm_id"] == legacy_article_id)
+    assert legacy["pieza_id"] is None
+    assert legacy["pieza_nombre"] is None
+    assert legacy["color_nombre"] == "ROJO-KARDEX SOLIDO-KARDEX"
+    assert legacy["color_hex"] == "#AA0011"
+
+
 def test_kardex_resumen_expone_catalogo_estable_y_exporta_todo(app, client, scm_config):
     actor_id, article_id, wip_id, _ = _catalog_fixture(app)
     headers = _headers(actor_id)

@@ -193,7 +193,7 @@ def generate_kg_kardex_xlsx(session, *, actor_id, pieza_id=None, _snapshot=False
         identity = balance_metadata.get(row["balance_id"], {})
         balance_values.append([
             row["warehouse_name"] or row["warehouse_code"] or (str(row["almacen_id"]) if row["almacen_id"] else None),
-            identity.get("pieza_id"), identity.get("pieza_nombre") or row["article_name"],
+            identity.get("pieza_id"), identity.get("pieza_nombre"),
             identity.get("molde_nombre"), identity.get("color_nombre"), identity.get("color_hex"),
             _as_float(row["cantidad_fisica_kg"]),
             _as_float(row["cantidad_reservada_kg"]), _as_float(row["cantidad_no_disponible_kg"]),
@@ -217,7 +217,7 @@ def generate_kg_kardex_xlsx(session, *, actor_id, pieza_id=None, _snapshot=False
         warehouse = warehouse_by_location.get(movement.saldo.ubicacion_id, {})
         movement_values.append([
             warehouse.get("warehouse_name") or warehouse.get("warehouse_code") or (str(warehouse.get("almacen_id")) if warehouse.get("almacen_id") else None),
-            identity.get("pieza_id"), identity.get("pieza_nombre") or movement.saldo.articulo.nombre,
+            identity.get("pieza_id"), identity.get("pieza_nombre"),
             identity.get("molde_nombre"), identity.get("color_nombre"), identity.get("color_hex"),
             _as_float(movement.cantidad_delta_kg), _as_float(movement.saldo_fisico_resultante_kg),
             identity.get("pieza_codigo"), identity.get("pieza_clave"), str(movement.id), str(movement.saldo.id),
