@@ -1,5 +1,6 @@
 """API de recepción de mangas producidas en Almacén."""
 
+from datetime import timezone
 from uuid import UUID
 
 from flask import Blueprint, jsonify, request
@@ -206,10 +207,16 @@ def transfer_return(transfer_id):
 
 @scm_warehouse_bp.get("/inventario/resumen")
 def inventory_summary_route():
-    payload = inventory_summary(db.session, actor_id=_actor_id())
-    from app.services.scm_kg_service import kg_summary
-    payload["piezas_kg"] = kg_summary(db.session, actor_id=_actor_id())
-    payload["as_of"] = db.session.scalar(db.func.now()).isoformat()
+    from app.services.scm_kg_service import kg_summary_payload
+    actor_id = _actor_id()
+    piezas_kg = (request.args.get("kardex", "").strip().upper() == "PIEZAS_WIP"
+                 and request.args.get("unidad", "").strip().upper() == "KG")
+    payload = {} if piezas_kg else inventory_summary(db.session, actor_id=actor_id)
+    payload.update(kg_summary_payload(db.session, actor_id=actor_id, include_locations=piezas_kg))
+    queried_at = db.session.scalar(db.func.now())
+    if queried_at.tzinfo is None:
+        queried_at = queried_at.replace(tzinfo=timezone.utc)
+    payload["as_of"] = queried_at.isoformat()
     return jsonify(payload)
 
 

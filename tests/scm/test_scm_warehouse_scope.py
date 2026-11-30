@@ -139,6 +139,15 @@ def test_almacen_configurable_activa_scope_fail_closed(
     )
     assert hidden_summary.status_code == 200
     assert hidden_summary.get_json()["items"] == []
+    pieces_query = {"unidad": "KG", "kardex": "PIEZAS_WIP"}
+    for resource, field in [("resumen", "piezas_kg"), ("movimientos", "items"), ("explorador", "items")]:
+        restricted = client.get(
+            f"/api/scm/v1/inventario/{resource}", headers=_headers(scoped_id), query_string=pieces_query,
+        )
+        assert restricted.status_code == 200
+        assert restricted.get_json()[field] == []
+        if resource == "resumen":
+            assert restricted.get_json()["ubicaciones"] == []
 
     assigned = client.post(
         f"/api/scm/v1/almacenes/{warehouse['id']}/trabajadores",

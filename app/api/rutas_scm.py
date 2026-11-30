@@ -600,7 +600,13 @@ def inventario_explorador():
 @scm_bp.get("/inventario/movimientos")
 def inventario_movimientos_listar():
     if request.args.get("unidad", "UN").strip().upper() == "KG":
-        from app.services.scm_kg_service import list_kg_movements
+        from app.services.scm_kg_service import explore_kg_movements, list_kg_movements
+        if request.args.get("kardex", "").strip().upper() == "PIEZAS_WIP":
+            return jsonify(explore_kg_movements(
+                db.session, actor_id=_actor_id(), query=request.args.get("q"),
+                location=request.args.get("ubicacion"), sort=request.args.get("ordenar", "RECIENTES"),
+                limit=request.args.get("limite", 25), cursor=request.args.get("cursor"),
+            ))
         return jsonify(list_kg_movements(
             db.session, actor_id=_actor_id(), limit=request.args.get("limite", 100),
         ))

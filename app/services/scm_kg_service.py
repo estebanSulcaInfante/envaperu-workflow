@@ -3,9 +3,11 @@
 import hashlib
 import json
 import os
+from datetime import datetime, timezone
 from decimal import Decimal
 
 from sqlalchemy import and_, false, func, or_, select
+from sqlalchemy.orm import contains_eager
 
 from app.models.scm_articulos import (
     CLASE_PIEZA_COLOR,
@@ -201,6 +203,13 @@ def _scope_filter(scope, article_column):
     return or_(*clauses) if clauses else false()
 
 
+def _read_metadata(scope):
+    return {
+        "as_of": datetime.now(timezone.utc).isoformat(),
+        "scope": {"configurado": scope["configured"], "control_transversal": scope["transversal"]},
+    }
+
+
 def list_kg_balances(session, *, actor_id):
     from app.services.scm_service_support import load_actor
     from app.services.scm_warehouse_scope_service import warehouse_scope
@@ -213,16 +222,66 @@ def list_kg_balances(session, *, actor_id):
     return {"items": [item.to_dict() for item in session.scalars(query).all()], "unidad": "KG", "unidad_inventario": "KG"}
 
 
-def list_kg_movements(session, *, actor_id, limit=100):
+def _kg_movement_query(session, actor_id):
     from app.services.scm_service_support import load_actor
     from app.services.scm_warehouse_scope_service import warehouse_scope
     load_actor(session, actor_id, capability="INVENTARIO_VER")
     scope = warehouse_scope(session, actor_id=actor_id)
-    query = select(ScmMovimientoInventarioKg).join(ScmMovimientoInventarioKg.saldo).join(ScmSaldoInventarioKg.articulo).join(ScmSaldoInventarioKg.ubicacion).order_by(ScmMovimientoInventarioKg.created_at.desc()).limit(min(max(int(limit or 100), 1), 500))
+    saldo = contains_eager(ScmMovimientoInventarioKg.saldo)
+    query = (
+        select(ScmMovimientoInventarioKg).select_from(ScmMovimientoInventarioKg)
+        .join(ScmMovimientoInventarioKg.saldo)
+        .join(ScmSaldoInventarioKg.articulo)
+        .join(ScmSaldoInventarioKg.ubicacion)
+        .options(saldo.contains_eager(ScmSaldoInventarioKg.articulo),
+                 saldo.contains_eager(ScmSaldoInventarioKg.ubicacion))
+    )
     scoped = _scope_filter(scope, ScmArticulo.clase)
     if scoped is not None:
         query = query.where(scoped)
+    return query, scope
+
+
+def list_kg_movements(session, *, actor_id, limit=100):
+    query, _ = _kg_movement_query(session, actor_id)
+    query = query.order_by(ScmMovimientoInventarioKg.created_at.desc()).limit(min(max(int(limit or 100), 1), 500))
     return {"items": [kg_movement_payload(item) for item in session.scalars(query).all()], "unidad": "KG", "unidad_inventario": "KG"}
+
+
+def explore_kg_movements(session, *, actor_id, query=None, location=None, sort="RECIENTES", limit=25, cursor=None):
+    movement = ScmMovimientoInventarioKg
+    statement, scope = _kg_movement_query(session, actor_id)
+    sort = str(sort).strip().upper()
+    if sort not in {"RECIENTES", "ANTIGUOS"}:
+        raise ScmServiceError("INVALID_INVENTORY_SORT", "Orden de movimientos no válido.", status_code=400)
+    limit = _page_limit(limit)
+    ledger = "MOVIMIENTOS_PIEZAS_WIP_KG"
+    decoded = _decode_inventory_cursor(cursor, ledger=ledger, sort=sort)
+    statement = statement.where(ScmArticulo.clase.in_(KG_CLASSES), ScmArticulo.unidad_inventario == "KG")
+    if location:
+        statement = statement.where(ScmUbicacionInventario.codigo == location.strip().upper())
+    pattern = _search_pattern(query)
+    if pattern:
+        search_fields = (ScmArticulo.codigo, ScmArticulo.nombre, ScmUbicacionInventario.codigo,
+                         ScmUbicacionInventario.nombre, movement.tipo, func.replace(movement.tipo, "_", " "),
+                         movement.motivo, movement.referencia_id)
+        statement = statement.where(or_(*(field.ilike(pattern, escape="\\") for field in search_fields)))
+    total = session.scalar(statement.with_only_columns(func.count(movement.id)))
+    after = _cursor_condition(decoded, sort=sort, primary=movement.created_at, row_id=movement.id)
+    if after is not None:
+        statement = statement.where(after)
+    chronological = movement.created_at.desc() if sort == "RECIENTES" else movement.created_at.asc()
+    rows = session.scalars(statement.order_by(chronological, movement.id.asc()).limit(limit + 1)).all()
+    visible = rows[:limit]
+    next_cursor = None
+    if len(rows) > limit:
+        last = visible[-1]
+        next_cursor = _encode_inventory_cursor(ledger=ledger, sort=sort, value=last.created_at.isoformat(), row_id=last.id)
+    return {
+        "items": [kg_movement_payload(row) for row in visible],
+        "page": {"total": total, "limit": limit, "has_more": next_cursor is not None, "next_cursor": next_cursor},
+        "unidad": "KG", "unidad_inventario": "KG", **_read_metadata(scope),
+    }
 
 
 def explore_kg_balances(session, *, actor_id, query=None, location=None, warehouse_id=None, stock_filter="TODOS", sort="CODIGO", limit=25, cursor=None):
@@ -335,16 +394,42 @@ def explore_kg_balances(session, *, actor_id, query=None, location=None, warehou
         next_cursor = _encode_inventory_cursor(
             ledger="PIEZAS_WIP_KG", sort=sort, value=value, row_id=last["id"],
         )
-    return {"items": items, "page": {"next_cursor": next_cursor, "limit": safe_limit, "has_more": next_cursor is not None, "total": int(total)}, "filters": {"kardex": "PIEZAS_WIP", "unidad": "KG", "q": str(query or "").strip(), "ubicacion": str(location or "").strip().upper() or None, "almacen_id": str(warehouse_id).strip() if warehouse_id else None, "disponibilidad": stock_filter, "ordenar": sort}, "unidad": "KG", "unidad_inventario": "KG"}
+    return {
+        "items": items, "unidad": "KG", "unidad_inventario": "KG",
+        "page": {"next_cursor": next_cursor, "limit": safe_limit, "has_more": next_cursor is not None, "total": int(total)},
+        "filters": {"kardex": "PIEZAS_WIP", "unidad": "KG", "q": str(query or "").strip(),
+                    "ubicacion": str(location or "").strip().upper() or None,
+                    "almacen_id": str(warehouse_id).strip() if warehouse_id else None,
+                    "disponibilidad": stock_filter, "ordenar": sort},
+        **_read_metadata(scope),
+    }
 
 
-def kg_summary(session, *, actor_id):
+def kg_summary_payload(session, *, actor_id, include_locations=False):
     from app.services.scm_service_support import load_actor
     from app.services.scm_warehouse_scope_service import warehouse_scope
     load_actor(session, actor_id, capability="INVENTARIO_VER")
     scope = warehouse_scope(session, actor_id=actor_id)
-    free = ScmSaldoInventarioKg.cantidad_fisica_kg - ScmSaldoInventarioKg.cantidad_reservada_kg - ScmSaldoInventarioKg.cantidad_no_disponible_kg
-    statement = select(ScmUbicacionInventario.almacen_id, func.count(ScmSaldoInventarioKg.id), func.sum(ScmSaldoInventarioKg.cantidad_fisica_kg), func.sum(ScmSaldoInventarioKg.cantidad_reservada_kg), func.sum(ScmSaldoInventarioKg.cantidad_no_disponible_kg), func.sum(free)).join(ScmSaldoInventarioKg, ScmSaldoInventarioKg.ubicacion_id == ScmUbicacionInventario.id).join(ScmArticulo, ScmArticulo.id == ScmSaldoInventarioKg.articulo_scm_id).where(ScmArticulo.unidad_inventario == "KG", ScmArticulo.clase.in_(sorted(KG_CLASSES))).group_by(ScmUbicacionInventario.almacen_id)
+    balance = ScmSaldoInventarioKg
+    location = ScmUbicacionInventario
+    free = balance.cantidad_fisica_kg - balance.cantidad_reservada_kg - balance.cantidad_no_disponible_kg
+    source = (select(location.almacen_id).select_from(location)
+              .join(balance, balance.ubicacion_id == location.id)
+              .join(ScmArticulo, ScmArticulo.id == balance.articulo_scm_id)
+              .where(ScmArticulo.unidad_inventario == "KG", ScmArticulo.clase.in_(KG_CLASSES)))
     scoped = _scope_filter(scope, ScmArticulo.clase)
-    if scoped is not None: statement = statement.where(scoped)
-    return [{"almacen_id": str(row[0]) if row[0] else None, "posiciones": row[1], "unidad": "KG", "fisico": format(row[2] or 0, "f"), "reservado": format(row[3] or 0, "f"), "no_disponible": format(row[4] or 0, "f"), "libre": format(row[5] or 0, "f")} for row in session.execute(statement).all()]
+    if scoped is not None:
+        source = source.where(scoped)
+    totals = source.add_columns(func.count(balance.id), func.sum(balance.cantidad_fisica_kg),
+                               func.sum(balance.cantidad_reservada_kg), func.sum(balance.cantidad_no_disponible_kg),
+                               func.sum(free)).group_by(location.almacen_id)
+    payload = {"piezas_kg": [
+        {"almacen_id": str(warehouse) if warehouse else None, "posiciones": positions, "unidad": "KG",
+         "fisico": format(physical or 0, "f"), "reservado": format(reserved or 0, "f"),
+         "no_disponible": format(unavailable or 0, "f"), "libre": format(available or 0, "f")}
+        for warehouse, positions, physical, reserved, unavailable, available in session.execute(totals)
+    ]}
+    if include_locations:
+        locations = source.with_only_columns(location.codigo, location.nombre).distinct().order_by(location.codigo)
+        payload["ubicaciones"] = [{"codigo": code, "nombre": name} for code, name in session.execute(locations)]
+    return payload

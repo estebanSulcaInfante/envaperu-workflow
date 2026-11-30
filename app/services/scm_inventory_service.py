@@ -88,14 +88,14 @@ def _decode_inventory_cursor(value, *, ledger, sort):
         padding = "=" * (-len(value) % 4)
         payload = json.loads(base64.urlsafe_b64decode(value + padding))
         if (
-            payload.get("v") != 1
+            not isinstance(payload, dict) or payload.get("v") != 1
             or payload.get("ledger") != ledger
             or payload.get("sort") != sort
         ):
             raise ValueError("cursor scope mismatch")
         if sort in {"FISICO_DESC", "LIBRE_DESC"}:
             Decimal(payload["value"])
-        elif sort == "ACTUALIZADO":
+        elif sort in {"ACTUALIZADO", "RECIENTES", "ANTIGUOS"}:
             datetime.fromisoformat(payload["value"])
         return {"value": payload["value"], "id": uuid.UUID(payload["id"])}
     except (
@@ -148,9 +148,10 @@ def _cursor_condition(cursor, *, sort, primary, row_id):
     if sort in {"FISICO_DESC", "LIBRE_DESC"}:
         value = Decimal(raw)
         return or_(primary < value, and_(primary == value, row_id > cursor["id"]))
-    if sort == "ACTUALIZADO":
+    if sort in {"ACTUALIZADO", "RECIENTES", "ANTIGUOS"}:
         value = datetime.fromisoformat(raw)
-        return or_(primary < value, and_(primary == value, row_id > cursor["id"]))
+        after = primary > value if sort == "ANTIGUOS" else primary < value
+        return or_(after, and_(primary == value, row_id > cursor["id"]))
     return or_(primary > raw, and_(primary == raw, row_id > cursor["id"]))
 
 
