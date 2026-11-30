@@ -163,14 +163,24 @@ def _begin_batch_transaction(session):
         connection.exec_driver_sql("BEGIN")
 
 
-def _scope_unit(session, actor, unit):
+def _scope_unit(session, actor, unit, *, scope=None):
     if unit is None:
         raise ScmServiceError("KG_UNIT_NOT_FOUND", "La identidad KG no existe.", status_code=404)
     if unit.ubicacion is not None:
-        _assert_kg_location_scope(session, actor_id=actor.id, location=unit.ubicacion, article_class=unit.articulo.clase)
+        if scope is None:
+            _assert_kg_location_scope(session, actor_id=actor.id, location=unit.ubicacion, article_class=unit.articulo.clase)
+        elif scope["configured"] and not scope["transversal"]:
+            classes = scope["classes"].get(unit.ubicacion.almacen_id, set())
+            if unit.ubicacion.almacen_id not in scope["warehouse_ids"] or unit.articulo.clase not in classes:
+                raise ScmServiceError(
+                    "INVENTORY_SCOPE_FORBIDDEN",
+                    "La ubicación no pertenece al alcance del almacén del actor.",
+                    status_code=403,
+                )
     else:
-        from app.services.scm_warehouse_scope_service import warehouse_scope
-        scope = warehouse_scope(session, actor_id=actor.id)
+        if scope is None:
+            from app.services.scm_warehouse_scope_service import warehouse_scope
+            scope = warehouse_scope(session, actor_id=actor.id)
         if scope["configured"] and not scope["transversal"] and unit.almacen_responsable_id not in scope["warehouse_ids"]:
             raise ScmServiceError("KG_UNIT_NOT_FOUND", "La identidad KG no pertenece al alcance del actor.", status_code=404)
     return unit
@@ -179,18 +189,26 @@ def _scope_unit(session, actor, unit):
 _PLAIN_MANGA_CODE = re.compile(r"OF[0-9A-Z]+-OT[0-9A-Z]+-M[0-9A-Z]+\Z", re.IGNORECASE)
 
 
-def _resolve_plain_manga_unit(session, code, *, actor=None):
+def _resolve_plain_manga_unit(session, code, *, actor=None, scope=None, prefetched=None):
     """Resolve an OF/OT/M barcode through the current PREPESAJE label."""
     value = str(code or "").strip().upper()
-    manga = session.scalar(select(ScmManga).where(ScmManga.codigo == value))
+    manga = (
+        prefetched["mangas_by_code"].get(value)
+        if prefetched is not None
+        else session.scalar(select(ScmManga).where(ScmManga.codigo == value))
+    )
     if manga is None:
         return None
     if manga.estado == "ANULADA":
         raise ScmServiceError("MANGA_NO_VIGENTE", "La manga de la etiqueta PREPESAJE no está vigente.", status_code=409)
-    label = session.scalar(
-        select(ScmEtiquetaManga)
-        .where(ScmEtiquetaManga.manga_id == manga.id, ScmEtiquetaManga.tipo == "PREPESAJE")
-        .order_by(ScmEtiquetaManga.version.desc(), ScmEtiquetaManga.id.desc())
+    label = (
+        prefetched["prepesaje_by_manga"].get(manga.id)
+        if prefetched is not None
+        else session.scalar(
+            select(ScmEtiquetaManga)
+            .where(ScmEtiquetaManga.manga_id == manga.id, ScmEtiquetaManga.tipo == "PREPESAJE")
+            .order_by(ScmEtiquetaManga.version.desc(), ScmEtiquetaManga.id.desc())
+        )
     )
     if label is None:
         raise ScmServiceError("KG_IDENTITY_MISSING", "La manga no tiene una etiqueta PREPESAJE vigente.", status_code=409)
@@ -198,26 +216,34 @@ def _resolve_plain_manga_unit(session, code, *, actor=None):
         raise ScmServiceError("ETIQUETA_INVALIDADA", "La etiqueta fue reemplazada. Escanea la versión vigente.", status_code=409)
     if label.estado != "IMPRESA":
         raise ScmServiceError("ETIQUETA_NO_IMPRESA", "La etiqueta PREPESAJE todavía no fue confirmada como impresa.", status_code=409)
-    existence = session.scalar(
-        select(ScmExistenciaMangaKg)
-        .where(ScmExistenciaMangaKg.manga_id == manga.id, ScmExistenciaMangaKg.estado_logistico != "REVERSADA")
-        .order_by(ScmExistenciaMangaKg.recibida_at.desc())
+    existence = (
+        prefetched["existence_by_manga"].get(manga.id)
+        if prefetched is not None
+        else session.scalar(
+            select(ScmExistenciaMangaKg)
+            .where(ScmExistenciaMangaKg.manga_id == manga.id, ScmExistenciaMangaKg.estado_logistico != "REVERSADA")
+            .order_by(ScmExistenciaMangaKg.recibida_at.desc())
+        )
     )
     if existence is None or existence.unidad_fisica_kg_id is None:
         raise ScmServiceError("KG_IDENTITY_MISSING", "La manga no tiene una identidad KG vigente.", status_code=409)
-    unit = session.get(ScmUnidadFisicaKg, existence.unidad_fisica_kg_id)
+    unit = (
+        prefetched["units_by_id"].get(existence.unidad_fisica_kg_id)
+        if prefetched is not None
+        else session.get(ScmUnidadFisicaKg, existence.unidad_fisica_kg_id)
+    )
     if unit is None:
         raise ScmServiceError("KG_IDENTITY_MISSING", "La manga no tiene una identidad KG vigente.", status_code=409)
     if actor is not None:
-        _scope_unit(session, actor, unit)
+        _scope_unit(session, actor, unit, scope=scope)
     if unit.estado == "HISTORICA":
         raise ScmServiceError("KG_UNIT_HISTORICAL", "La etiqueta apunta a una identidad KG histórica; usa la identidad vigente.", status_code=409)
     return unit
 
 
-def _assert_current_unit_label(session, unit):
+def _assert_current_unit_label(session, unit, *, current_label=None):
     """Reject a typed/barcode alias when its current KG label is invalid."""
-    label = session.scalar(
+    label = current_label or session.scalar(
         select(ScmEtiquetaUnidadKg)
         .where(ScmEtiquetaUnidadKg.unidad_id == unit.id)
         .order_by(ScmEtiquetaUnidadKg.version.desc(), ScmEtiquetaUnidadKg.id.desc())
@@ -227,7 +253,7 @@ def _assert_current_unit_label(session, unit):
     return unit
 
 
-def _unit_by_code(session, code, *, actor=None):
+def _unit_by_code(session, code, *, actor=None, scope=None, prefetched=None):
     value = str(code or "").strip()
     # The station may scan either the unit code/public id or the compact
     # label QR.  QR parsing is deliberately strict and never trusts a mass
@@ -240,34 +266,63 @@ def _unit_by_code(session, code, *, actor=None):
     except (ValueError, TypeError, json.JSONDecodeError):
         pass
     if label_public_id is not None:
-        label = session.scalar(select(ScmEtiquetaUnidadKg).where(ScmEtiquetaUnidadKg.public_id == label_public_id))
+        label = (
+            prefetched["unit_labels_by_public"].get(label_public_id)
+            if prefetched is not None
+            else session.scalar(select(ScmEtiquetaUnidadKg).where(ScmEtiquetaUnidadKg.public_id == label_public_id))
+        )
         if label is not None:
-            current_label = session.scalar(select(ScmEtiquetaUnidadKg).where(
-                ScmEtiquetaUnidadKg.unidad_id == label.unidad_id,
-            ).order_by(ScmEtiquetaUnidadKg.version.desc()).limit(1))
-            unit = session.get(ScmUnidadFisicaKg, label.unidad_id)
+            current_label = (
+                prefetched["current_unit_label_by_unit"].get(label.unidad_id)
+                if prefetched is not None
+                else session.scalar(select(ScmEtiquetaUnidadKg).where(
+                    ScmEtiquetaUnidadKg.unidad_id == label.unidad_id,
+                ).order_by(ScmEtiquetaUnidadKg.version.desc()).limit(1))
+            )
+            unit = (
+                prefetched["units_by_id"].get(label.unidad_id)
+                if prefetched is not None
+                else session.get(ScmUnidadFisicaKg, label.unidad_id)
+            )
             if actor is not None and unit is not None:
-                _scope_unit(session, actor, unit)
+                _scope_unit(session, actor, unit, scope=scope)
             if current_label is None or current_label.id != label.id:
                 raise ScmServiceError("KG_LABEL_VERSION_CONFLICT", "La etiqueta KG ya no es la versión vigente.", status_code=409)
             if label.estado == "INVALIDADA":
                 raise ScmServiceError("KG_LABEL_NOT_PRINTABLE", "La etiqueta KG está invalidada.", status_code=409)
             return unit
-        manga_label = session.scalar(select(ScmEtiquetaManga).where(ScmEtiquetaManga.public_id == label_public_id))
+        manga_label = (
+            prefetched["manga_labels_by_public"].get(label_public_id)
+            if prefetched is not None
+            else session.scalar(select(ScmEtiquetaManga).where(ScmEtiquetaManga.public_id == label_public_id))
+        )
         if manga_label is not None:
-            manga = session.get(ScmManga, manga_label.manga_id)
-            existing = session.scalar(select(ScmExistenciaMangaKg).where(
-                ScmExistenciaMangaKg.manga_id == manga_label.manga_id,
-                ScmExistenciaMangaKg.estado_logistico != "REVERSADA",
-            ))
+            manga = (
+                prefetched["mangas_by_id"].get(manga_label.manga_id)
+                if prefetched is not None
+                else session.get(ScmManga, manga_label.manga_id)
+            )
+            existing = (
+                prefetched["existence_by_manga"].get(manga_label.manga_id)
+                if prefetched is not None
+                else session.scalar(select(ScmExistenciaMangaKg).where(
+                    ScmExistenciaMangaKg.manga_id == manga_label.manga_id,
+                    ScmExistenciaMangaKg.estado_logistico != "REVERSADA",
+                ))
+            )
             if actor is not None and existing is not None and existing.ubicacion is not None:
                 try:
-                    _assert_kg_location_scope(
-                        session,
-                        actor_id=actor.id,
-                        location=existing.ubicacion,
-                        article_class=existing.articulo.clase,
-                    )
+                    if scope is None:
+                        _assert_kg_location_scope(
+                            session,
+                            actor_id=actor.id,
+                            location=existing.ubicacion,
+                            article_class=existing.articulo.clase,
+                        )
+                    elif scope["configured"] and not scope["transversal"]:
+                        classes = scope["classes"].get(existing.ubicacion.almacen_id, set())
+                        if existing.ubicacion.almacen_id not in scope["warehouse_ids"] or existing.articulo.clase not in classes:
+                            raise ScmServiceError("INVENTORY_SCOPE_FORBIDDEN", "La ubicación no pertenece al alcance del almacén del actor.", status_code=403)
                 except ScmServiceError as error:
                     raise ScmServiceError(
                         "KG_UNIT_NOT_FOUND",
@@ -280,10 +335,14 @@ def _unit_by_code(session, code, *, actor=None):
                 raise ScmServiceError("ETIQUETA_INVALIDADA", "La etiqueta fue reemplazada. Escanea la versión vigente.", status_code=409)
             if manga_label.estado != "IMPRESA":
                 raise ScmServiceError("ETIQUETA_NO_IMPRESA", "La etiqueta PREPESAJE todavía no fue confirmada como impresa.", status_code=409)
-            current_label = session.scalar(select(ScmEtiquetaManga).where(
-                ScmEtiquetaManga.manga_id == manga_label.manga_id,
-                ScmEtiquetaManga.tipo == "PREPESAJE",
-            ).order_by(ScmEtiquetaManga.version.desc()).limit(1))
+            current_label = (
+                prefetched["prepesaje_by_manga"].get(manga_label.manga_id)
+                if prefetched is not None
+                else session.scalar(select(ScmEtiquetaManga).where(
+                    ScmEtiquetaManga.manga_id == manga_label.manga_id,
+                    ScmEtiquetaManga.tipo == "PREPESAJE",
+                ).order_by(ScmEtiquetaManga.version.desc()).limit(1))
+            )
             if current_label is None or current_label.id != manga_label.id:
                 raise ScmServiceError("ETIQUETA_VERSION_CONFLICT", "La etiqueta PREPESAJE ya no es la versión vigente.", status_code=409)
             if manga is None or manga.estado == "ANULADA":
@@ -291,11 +350,15 @@ def _unit_by_code(session, code, *, actor=None):
             existence = existing
             if existence is None or existence.unidad_fisica_kg_id is None:
                 raise ScmServiceError("KG_IDENTITY_MISSING", "La manga no tiene una identidad KG vigente; no se creará ni reconstruirá automáticamente.", status_code=409)
-            unit = session.get(ScmUnidadFisicaKg, existence.unidad_fisica_kg_id)
+            unit = (
+                prefetched["units_by_id"].get(existence.unidad_fisica_kg_id)
+                if prefetched is not None
+                else session.get(ScmUnidadFisicaKg, existence.unidad_fisica_kg_id)
+            )
             if unit is None:
                 raise ScmServiceError("KG_IDENTITY_MISSING", "La manga no tiene una identidad KG vigente; no se creará ni reconstruirá automáticamente.", status_code=409)
             if actor is not None:
-                _scope_unit(session, actor, unit)
+                _scope_unit(session, actor, unit, scope=scope)
             if unit.estado == "HISTORICA":
                 raise ScmServiceError("KG_UNIT_HISTORICAL", "La etiqueta apunta a una identidad KG histórica; usa la identidad vigente.", status_code=409)
             return unit
@@ -303,10 +366,15 @@ def _unit_by_code(session, code, *, actor=None):
         public_id = UUID(value)
     except (ValueError, TypeError):
         public_id = None
-    query = select(ScmUnidadFisicaKg).where(
-        or_(ScmUnidadFisicaKg.codigo == value, ScmUnidadFisicaKg.public_id == public_id) if public_id else ScmUnidadFisicaKg.codigo == value
-    )
-    unit = session.scalar(query)
+    if prefetched is not None and public_id:
+        unit = prefetched["units_by_public"].get(public_id)
+    elif prefetched is not None and not _PLAIN_MANGA_CODE.fullmatch(value):
+        unit = prefetched["units_by_code"].get(value)
+    else:
+        query = select(ScmUnidadFisicaKg).where(
+            or_(ScmUnidadFisicaKg.codigo == value, ScmUnidadFisicaKg.public_id == public_id) if public_id else ScmUnidadFisicaKg.codigo == value
+        )
+        unit = session.scalar(query)
     if unit is not None:
         _assert_current_unit_label(session, unit)
         # Typed KG-OF and plain OF barcodes are aliases of the same manga
@@ -314,11 +382,11 @@ def _unit_by_code(session, code, *, actor=None):
         # the unit so a stale barcode cannot bypass an invalidated QR.
         manga_code = value[3:] if value.upper().startswith("KG-") else value
         if _PLAIN_MANGA_CODE.fullmatch(manga_code):
-            resolved = _resolve_plain_manga_unit(session, manga_code, actor=actor)
+            resolved = _resolve_plain_manga_unit(session, manga_code, actor=actor, scope=scope, prefetched=prefetched)
             return resolved or unit
         return unit
     if _PLAIN_MANGA_CODE.fullmatch(value):
-        return _resolve_plain_manga_unit(session, value, actor=actor)
+        return _resolve_plain_manga_unit(session, value, actor=actor, scope=scope, prefetched=prefetched)
     return None
 
 
@@ -583,9 +651,7 @@ def _outgoing_unit_dto(session, unit):
     }
 
 
-def resolve_kg_outgoing(session, *, actor_id, code):
-    """Resolve a scan for the direct Armado flow without return details."""
-    actor = load_actor(session, actor_id)
+def _assert_outgoing_capabilities(actor):
     if not (actor.tiene_capacidad("PICKING_PREPARAR") and actor.tiene_capacidad("PICKING_DESPACHAR")):
         raise ScmServiceError(
             "CAPABILITY_REQUIRED",
@@ -593,10 +659,13 @@ def resolve_kg_outgoing(session, *, actor_id, code):
             status_code=403,
             details={"capabilities_all": ["PICKING_PREPARAR", "PICKING_DESPACHAR"]},
         )
-    unit = _unit_by_code(session, code, actor=actor)
+
+
+def _resolve_kg_outgoing_for_actor(session, *, actor, code, scope=None, prefetched=None):
+    unit = _unit_by_code(session, code, actor=actor, scope=scope, prefetched=prefetched)
     if unit is None:
         raise ScmServiceError("KG_UNIT_NOT_FOUND", "La identidad KG no existe.", status_code=404)
-    _scope_unit(session, actor, unit)
+    _scope_unit(session, actor, unit, scope=scope)
     if unit.estado == "HISTORICA":
         raise ScmServiceError(
             "KG_UNIT_HISTORICAL",
@@ -610,6 +679,192 @@ def resolve_kg_outgoing(session, *, actor_id, code):
             status_code=409,
         )
     return {"unit": _outgoing_unit_dto(session, unit)}
+
+
+def resolve_kg_outgoing(session, *, actor_id, code):
+    """Resolve a scan for the direct Armado flow without return details."""
+    actor = load_actor(session, actor_id)
+    _assert_outgoing_capabilities(actor)
+    return _resolve_kg_outgoing_for_actor(session, actor=actor, code=code)
+
+
+def _prefetch_kg_outgoing_codes(session, codes):
+    """Load common direct/OF/QR identity rows once for a validation batch."""
+    values = {code.strip() for code in codes}
+    direct_values = {
+        value for value in values
+        if not value.lstrip().startswith("{")
+        and not _PLAIN_MANGA_CODE.fullmatch(value)
+    }
+    unit_by_code = {
+        unit.codigo: unit for unit in session.scalars(
+            select(ScmUnidadFisicaKg).where(ScmUnidadFisicaKg.codigo.in_(direct_values))
+        ).all()
+    } if direct_values else {}
+
+    label_ids = set()
+    for value in values:
+        try:
+            decoded = json.loads(value)
+            if isinstance(decoded, dict) and decoded.get("v") == 1:
+                label_ids.add(UUID(str(decoded.get("label_id"))))
+        except (ValueError, TypeError, json.JSONDecodeError):
+            continue
+
+    unit_labels = session.scalars(
+        select(ScmEtiquetaUnidadKg).where(ScmEtiquetaUnidadKg.public_id.in_(label_ids))
+    ).all() if label_ids else []
+    manga_labels = session.scalars(
+        select(ScmEtiquetaManga).where(ScmEtiquetaManga.public_id.in_(label_ids))
+    ).all() if label_ids else []
+    manga_codes = set()
+    for value in values:
+        normalized = value.upper()
+        if _PLAIN_MANGA_CODE.fullmatch(normalized):
+            manga_codes.add(normalized)
+        elif normalized.startswith("KG-") and _PLAIN_MANGA_CODE.fullmatch(normalized[3:]):
+            manga_codes.add(normalized[3:])
+    mangas = session.scalars(
+        select(ScmManga).where(ScmManga.codigo.in_(manga_codes))
+    ).all() if manga_codes else []
+    mangas_by_id = {manga.id: manga for manga in mangas}
+    mangas_by_code = {manga.codigo.upper(): manga for manga in mangas}
+    manga_ids = {manga.id for manga in mangas} | {label.manga_id for label in manga_labels}
+
+    prepesaje_labels = session.scalars(
+        select(ScmEtiquetaManga).where(
+            ScmEtiquetaManga.manga_id.in_(manga_ids),
+            ScmEtiquetaManga.tipo == "PREPESAJE",
+        )
+    ).all() if manga_ids else []
+    # The resolver chooses the highest label version (and latest id on ties).
+    prepesaje_by_manga = {}
+    for label in prepesaje_labels:
+        previous = prepesaje_by_manga.get(label.manga_id)
+        if previous is None or (label.version, label.id) > (previous.version, previous.id):
+            prepesaje_by_manga[label.manga_id] = label
+    manga_ids |= {label.manga_id for label in prepesaje_labels}
+
+    existences = session.scalars(
+        select(ScmExistenciaMangaKg).where(
+            ScmExistenciaMangaKg.manga_id.in_(manga_ids),
+            ScmExistenciaMangaKg.estado_logistico != "REVERSADA",
+        )
+    ).all() if manga_ids else []
+    existence_by_manga = {}
+    for existence in existences:
+        previous = existence_by_manga.get(existence.manga_id)
+        if previous is None or (existence.recibida_at, existence.id) > (previous.recibida_at, previous.id):
+            existence_by_manga[existence.manga_id] = existence
+
+    unit_ids = {unit.id for unit in unit_by_code.values()}
+    unit_ids.update(label.unidad_id for label in unit_labels)
+    unit_ids.update(
+        existence.unidad_fisica_kg_id for existence in existence_by_manga.values()
+        if existence.unidad_fisica_kg_id is not None
+    )
+    public_ids = set()
+    for value in values:
+        if value.lstrip().startswith("{"):
+            continue
+        try:
+            parsed_public_id = UUID(value)
+        except (ValueError, TypeError):
+            continue
+        public_ids.add(parsed_public_id)
+    units = session.scalars(
+        select(ScmUnidadFisicaKg).where(
+            or_(ScmUnidadFisicaKg.id.in_(unit_ids), ScmUnidadFisicaKg.public_id.in_(public_ids))
+            if unit_ids and public_ids else (
+                ScmUnidadFisicaKg.id.in_(unit_ids) if unit_ids else ScmUnidadFisicaKg.public_id.in_(public_ids)
+            )
+        )
+    ).all() if unit_ids or public_ids else []
+    units_by_id = {unit.id: unit for unit in units}
+    units_by_id.update({unit.id: unit for unit in unit_by_code.values()})
+    all_unit_labels = session.scalars(
+        select(ScmEtiquetaUnidadKg).where(ScmEtiquetaUnidadKg.unidad_id.in_(unit_ids))
+    ).all() if unit_ids else []
+    current_unit_label_by_unit = {}
+    for label in all_unit_labels:
+        previous = current_unit_label_by_unit.get(label.unidad_id)
+        if previous is None or (label.version, label.id) > (previous.version, previous.id):
+            current_unit_label_by_unit[label.unidad_id] = label
+
+    missing_manga_ids = {
+        label.manga_id for label in manga_labels
+        if label.manga_id not in mangas_by_id
+    }
+    if missing_manga_ids:
+        mangas_by_id.update({manga.id: manga for manga in session.scalars(
+            select(ScmManga).where(ScmManga.id.in_(missing_manga_ids))
+        ).all()})
+    return {
+        "units_by_code": unit_by_code,
+        "units_by_id": units_by_id,
+        "units_by_public": {unit.public_id: unit for unit in units if unit.public_id in public_ids},
+        "unit_labels_by_public": {label.public_id: label for label in unit_labels},
+        "current_unit_label_by_unit": current_unit_label_by_unit,
+        "manga_labels_by_public": {label.public_id: label for label in manga_labels},
+        "mangas_by_id": mangas_by_id,
+        "mangas_by_code": mangas_by_code,
+        "prepesaje_by_manga": prepesaje_by_manga,
+        "existence_by_manga": existence_by_manga,
+    }
+
+
+def validate_kg_outgoing_batch(session, *, actor_id, codes):
+    """Validate up to 500 direct-Armado scans in one read-only request."""
+    actor = load_actor(session, actor_id)
+    _assert_outgoing_capabilities(actor)
+    if not isinstance(codes, list) or not codes:
+        raise ScmServiceError(
+            "CODIGOS_REQUIRED",
+            "codigos debe contener al menos un código.",
+            status_code=400,
+        )
+    if len(codes) > 500:
+        raise ScmServiceError(
+            "CODIGOS_TOO_MANY",
+            "codigos no puede contener más de 500 códigos.",
+            status_code=422,
+        )
+    for index, code in enumerate(codes):
+        if not isinstance(code, str):
+            raise ScmServiceError(
+                "CODIGO_INVALIDO",
+                "Cada código debe ser texto.",
+                status_code=400,
+                details={"index": index},
+            )
+
+    from app.services.scm_warehouse_scope_service import warehouse_scope
+    scope = warehouse_scope(session, actor_id=actor.id, actor=actor)
+
+    prefetched = _prefetch_kg_outgoing_codes(session, codes)
+
+    # Duplicate scans are common on readers. Reuse both successful and failed
+    # outcomes while keeping every response row independent to its caller.
+    resolved_by_code = {}
+    items = []
+    for code in codes:
+        cache_key = code.strip()
+        cached = resolved_by_code.get(cache_key)
+        if cached is not None:
+            items.append(copy.deepcopy(cached))
+            continue
+        try:
+            item = {"ok": True, **_resolve_kg_outgoing_for_actor(
+                session, actor=actor, code=code, scope=scope, prefetched=prefetched
+            )}
+        except ScmServiceError as error:
+            item = {
+                "ok": False,
+                "error": {"code": error.code, "message": error.message},
+            }
+        resolved_by_code[cache_key] = item
+        items.append(copy.deepcopy(item))
+    return {"items": items}
 
 
 def reserve_kg_unit(session, *, actor_id, unit_id, operation_id, data):

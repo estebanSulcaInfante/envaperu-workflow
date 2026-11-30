@@ -6,7 +6,7 @@ from flask import Blueprint, jsonify, request
 
 from app.extensions import db
 from app.services.scm_auth import request_actor_id
-from app.services.scm_service_support import ScmServiceError
+from app.services.scm_service_support import ScmServiceError, reject_unknown_fields
 from app.services.scm_warehouse_service import (
     close_receiving_session,
     create_receiving_session,
@@ -52,6 +52,7 @@ from app.services.scm_kg_custody_service import (
     reserve_kg_unit,
     resolve_kg_return,
     resolve_kg_outgoing,
+    validate_kg_outgoing_batch,
     withdraw_kg_unit,
     withdraw_kg_batch,
     get_kg_withdrawal_batch,
@@ -311,6 +312,17 @@ def kg_identity_resolve(code):
 @scm_warehouse_bp.get("/unidades-kg/resolver-salida/<path:code>")
 def kg_outgoing_identity_resolve(code):
     return jsonify(resolve_kg_outgoing(db.session, actor_id=_actor_id(), code=code))
+
+
+@scm_warehouse_bp.post("/unidades-kg/validar-salida-lote")
+def kg_outgoing_identity_validate_batch():
+    body = _body()
+    reject_unknown_fields(body, allowed={"codigos"})
+    return jsonify(validate_kg_outgoing_batch(
+        db.session,
+        actor_id=_actor_id(),
+        codes=body.get("codigos"),
+    ))
 
 
 @scm_warehouse_bp.post("/unidades-kg/<uuid:unit_id>/reservas")

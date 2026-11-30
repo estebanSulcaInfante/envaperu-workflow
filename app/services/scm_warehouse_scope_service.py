@@ -73,8 +73,10 @@ def _classes(value):
     return sorted({item.strip().upper() for item in value if item.strip()})
 
 
-def warehouse_scope(session, *, actor_id):
-    actor = load_actor(session, actor_id)
+def warehouse_scope(session, *, actor_id, actor=None):
+    # Read-only callers that already authenticated the actor can pass it in;
+    # this avoids reloading the same permissions once per row in batch reads.
+    actor = actor or load_actor(session, actor_id)
     configured = session.scalar(select(ScmAlmacen.id).where(ScmAlmacen.activo.is_(True)).limit(1)) is not None
     transversal = actor.tiene_capacidad("INVENTARIO_CONTROL_TRANSVERSAL")
     assignments = session.scalars(
