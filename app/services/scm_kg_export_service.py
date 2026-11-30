@@ -61,8 +61,19 @@ def _write_sheet(workbook, title, headers, rows, table_name):
     return sheet
 
 
-def generate_kg_kardex_xlsx(session, *, actor_id, pieza_id=None):
+def generate_kg_kardex_xlsx(session, *, actor_id, pieza_id=None, _snapshot=False):
     """Build the complete scoped balances and movements workbook in memory."""
+    if not _snapshot:
+        bind = session.get_bind()
+        if bind.dialect.name == "postgresql":
+            from sqlalchemy.orm import Session
+            reader = Session(bind=bind.execution_options(isolation_level="REPEATABLE READ"))
+            try:
+                return generate_kg_kardex_xlsx(
+                    reader, actor_id=actor_id, pieza_id=pieza_id, _snapshot=True,
+                )
+            finally:
+                reader.close()
     from app.services.scm_service_support import load_actor
     from app.services.scm_warehouse_scope_service import warehouse_scope
 
@@ -74,21 +85,32 @@ def generate_kg_kardex_xlsx(session, *, actor_id, pieza_id=None):
         ScmArticulo.clase.in_(KG_CLASSES),
         ScmArticulo.unidad_inventario == "KG",
     ]
+    article_filter = None
     if pieza_id is not None:
+        from app.services.scm_service_support import ScmServiceError
+        selector = str(pieza_id).strip().upper()
+        if ":" in selector:
+            selector_kind, selector_value = selector.split(":", 1)
+        else:
+            selector_kind, selector_value = "PIEZA", selector
         try:
-            pieza_id = int(pieza_id)
+            selector_number = int(selector_value)
         except (TypeError, ValueError) as exc:
-            from app.services.scm_service_support import ScmServiceError
-            raise ScmServiceError("INVALID_PIEZA_ID", "pieza_id debe ser un entero.", status_code=422) from exc
-        if pieza_id <= 0:
-            from app.services.scm_service_support import ScmServiceError
-            raise ScmServiceError("INVALID_PIEZA_ID", "pieza_id debe ser positivo.", status_code=422)
-        piece_articles = (
-            select(ScmArticuloPiezaColor.articulo_id)
-            .join(PiezaColor, PiezaColor.sku == ScmArticuloPiezaColor.pieza_color_sku)
-            .where(PiezaColor.pieza_id == pieza_id)
-        )
-        conditions.append(ScmArticulo.id.in_(piece_articles))
+            raise ScmServiceError("INVALID_PIEZA_ID", "pieza_id debe ser un identificador PIEZA/WIP/ARTICULO válido.", status_code=422) from exc
+        if selector_number <= 0 or selector_kind not in {"PIEZA", "WIP", "ARTICULO"}:
+            raise ScmServiceError("INVALID_PIEZA_ID", "pieza_id debe ser un identificador PIEZA/WIP/ARTICULO válido.", status_code=422)
+        if selector_kind == "PIEZA":
+            piece_articles = (
+                select(ScmArticuloPiezaColor.articulo_id)
+                .join(PiezaColor, PiezaColor.sku == ScmArticuloPiezaColor.pieza_color_sku)
+                .where(PiezaColor.pieza_id == selector_number)
+            )
+            article_filter = ScmArticulo.id.in_(piece_articles)
+        elif selector_kind == "WIP":
+            article_filter = (ScmArticulo.id == selector_number) & (ScmArticulo.clase == "SUBENSAMBLE_WIP")
+        else:
+            article_filter = ScmArticulo.id == selector_number
+        conditions.append(article_filter)
     scoped = _scope_filter(scope, ScmArticulo.clase)
     if scoped is not None:
         conditions.append(scoped)
@@ -121,8 +143,8 @@ def generate_kg_kardex_xlsx(session, *, actor_id, pieza_id=None):
     ).mappings().all()
 
     movement_query, _ = _kg_movement_query(session, actor_id)
-    if pieza_id is not None:
-        movement_query = movement_query.where(ScmArticulo.id.in_(piece_articles))
+    if article_filter is not None:
+        movement_query = movement_query.where(article_filter)
     movements = session.scalars(
         movement_query
         .where(ScmArticulo.clase.in_(KG_CLASSES), ScmArticulo.unidad_inventario == "KG")
@@ -160,50 +182,48 @@ def generate_kg_kardex_xlsx(session, *, actor_id, pieza_id=None):
     movement_metadata = _kg_movement_row_metadata(session, all_metadata_rows[len(balance_rows):])
 
     balance_headers = [
-        "almacen_id", "almacen_codigo", "almacen_nombre", "pieza_id", "pieza_clave",
-        "pieza_codigo", "pieza_nombre", "Moldes registrados", "color_nombre", "color_hex", "saldo_id",
-        "articulo_scm_id", "articulo_codigo", "articulo_nombre", "clase", "ubicacion_codigo",
-        "ubicacion_nombre", "cantidad_fisica_kg", "cantidad_reservada_kg",
-        "cantidad_no_disponible_kg", "cantidad_libre_kg", "cantidad_retirada_kg",
-        "atributo_proceso", "version", "updated_at",
+        "Almacén", "Pieza ID", "Pieza", "Moldes registrados", "Color", "Color HEX",
+        "Físico (kg)", "Reservado (kg)", "No disponible (kg)", "Libre (kg)",
+        "Código pieza", "Clave pieza", "Saldo ID", "Artículo SCM ID", "Código artículo",
+        "Nombre artículo", "Clase", "Ubicación código", "Ubicación nombre",
+        "Retirado (kg)", "Atributo proceso", "Versión", "Actualizado",
     ]
     balance_values = []
     for row in balance_rows:
         identity = balance_metadata.get(row["balance_id"], {})
         balance_values.append([
-            str(row["almacen_id"]) if row["almacen_id"] else None, row["warehouse_code"],
-            row["warehouse_name"], identity.get("pieza_id"), identity.get("pieza_clave"),
-            identity.get("pieza_codigo"), identity.get("pieza_nombre"), identity.get("molde_nombre"), identity.get("color_nombre"),
-            identity.get("color_hex"), str(row["balance_id"]), row["article_id"],
-            row["article_code"], row["article_name"], row["class_name"], row["location_code"],
-            row["location_name"], _as_float(row["cantidad_fisica_kg"]),
+            row["warehouse_name"] or row["warehouse_code"] or (str(row["almacen_id"]) if row["almacen_id"] else None),
+            identity.get("pieza_id"), identity.get("pieza_nombre") or row["article_name"],
+            identity.get("molde_nombre"), identity.get("color_nombre"), identity.get("color_hex"),
+            _as_float(row["cantidad_fisica_kg"]),
             _as_float(row["cantidad_reservada_kg"]), _as_float(row["cantidad_no_disponible_kg"]),
             _as_float(row["cantidad_fisica_kg"] - row["cantidad_reservada_kg"] - row["cantidad_no_disponible_kg"]),
-            _as_float(row["cantidad_retirada_kg"]), row["atributo_proceso"], row["version"],
+            identity.get("pieza_codigo"), identity.get("pieza_clave"), str(row["balance_id"]), row["article_id"],
+            row["article_code"], row["article_name"], row["class_name"], row["location_code"],
+            row["location_name"], _as_float(row["cantidad_retirada_kg"]), row["atributo_proceso"], row["version"],
             row["updated_at"].isoformat() if row["updated_at"] else None,
         ])
 
     movement_headers = [
-        "almacen_id", "almacen_codigo", "almacen_nombre", "pieza_id", "pieza_clave",
-        "pieza_codigo", "pieza_nombre", "Molde", "color_nombre", "color_hex", "movimiento_id", "saldo_id",
-        "articulo_scm_id", "articulo_codigo", "articulo_nombre", "clase", "ubicacion_codigo", "tipo", "cantidad_delta_kg",
-        "saldo_fisico_resultante_kg", "motivo", "referencia_tipo", "referencia_id",
-        "actor_id", "operation_id", "created_at",
+        "Almacén", "Pieza ID", "Pieza", "Molde", "Color", "Color HEX",
+        "Cantidad (kg)", "Saldo resultante (kg)", "Código pieza", "Clave pieza", "Movimiento ID",
+        "Saldo ID", "Artículo SCM ID", "Código artículo", "Nombre artículo", "Clase",
+        "Ubicación código", "Tipo", "Motivo", "Referencia tipo", "Referencia ID", "Actor ID",
+        "Operación ID", "Creado",
     ]
     movement_values = []
     for movement in movements:
         identity = movement_metadata.get(movement.id, {})
         warehouse = warehouse_by_location.get(movement.saldo.ubicacion_id, {})
         movement_values.append([
-            str(warehouse.get("almacen_id")) if warehouse.get("almacen_id") else None,
-            warehouse.get("warehouse_code"), warehouse.get("warehouse_name"),
-            identity.get("pieza_id"), identity.get("pieza_clave"), identity.get("pieza_codigo"), identity.get("pieza_nombre"),
+            warehouse.get("warehouse_name") or warehouse.get("warehouse_code") or (str(warehouse.get("almacen_id")) if warehouse.get("almacen_id") else None),
+            identity.get("pieza_id"), identity.get("pieza_nombre") or movement.saldo.articulo.nombre,
             identity.get("molde_nombre"), identity.get("color_nombre"), identity.get("color_hex"),
-            str(movement.id), str(movement.saldo.id),
+            _as_float(movement.cantidad_delta_kg), _as_float(movement.saldo_fisico_resultante_kg),
+            identity.get("pieza_codigo"), identity.get("pieza_clave"), str(movement.id), str(movement.saldo.id),
             movement.saldo.articulo_scm_id, movement.saldo.articulo.codigo,
             movement.saldo.articulo.nombre, movement.saldo.articulo.clase,
-            movement.saldo.ubicacion.codigo, movement.tipo, _as_float(movement.cantidad_delta_kg),
-            _as_float(movement.saldo_fisico_resultante_kg), movement.motivo,
+            movement.saldo.ubicacion.codigo, movement.tipo, movement.motivo,
             movement.referencia_tipo, movement.referencia_id, movement.actor_id,
             str(movement.operation_id), movement.created_at.isoformat() if movement.created_at else None,
         ])
