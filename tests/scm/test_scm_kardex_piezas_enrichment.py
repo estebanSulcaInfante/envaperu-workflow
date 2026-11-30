@@ -160,3 +160,14 @@ def test_kardex_resumen_expone_catalogo_estable_y_exporta_todo(app, client, scm_
     assert saldo_sheet.max_row == 3
     kilos_column = headers_row.index("cantidad_fisica_kg") + 1
     assert isinstance(saldo_sheet.cell(2, kilos_column).value, (int, float))
+
+    piece_id = piece_entries[0]["id"].split(":", 1)[1]
+    filtered = client.get(
+        "/api/scm/v1/inventario/kardex-piezas/exportar",
+        headers=headers,
+        query_string={"pieza_id": piece_id},
+    )
+    filtered_book = load_workbook(BytesIO(filtered.data), read_only=False)
+    assert filtered.status_code == 200
+    assert filtered_book["Saldos"].max_row == 2
+    assert filtered_book["Movimientos"].max_row == 2
