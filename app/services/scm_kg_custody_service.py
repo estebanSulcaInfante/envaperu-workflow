@@ -9,6 +9,7 @@ from uuid import UUID, uuid4, uuid5
 
 from flask import current_app
 from sqlalchemy import and_, case, func, or_, select
+from sqlalchemy.orm import selectinload
 
 from app.models.scm_articulos import ScmArticulo
 from app.models.scm_auditoria import ScmEvento
@@ -1427,11 +1428,22 @@ def receive_kg_return(session, *, actor_id, unit_id, operation_id, data):
 
 def list_kg_retiros(session, *, actor_id):
     actor = load_actor(session, actor_id, capability="ABASTECIMIENTO_VER")
+    from app.services.scm_warehouse_scope_service import warehouse_scope
+    scope = warehouse_scope(session, actor_id=actor.id, actor=actor)
     items = []
-    for retiro in session.scalars(select(ScmRetiroArmadoKg).order_by(ScmRetiroArmadoKg.created_at.desc())).all():
+    retiro_query = select(ScmRetiroArmadoKg).options(
+        selectinload(ScmRetiroArmadoKg.items)
+        .selectinload(ScmRetiroArmadoKgItem.unidad)
+        .selectinload(ScmUnidadFisicaKg.articulo),
+        selectinload(ScmRetiroArmadoKg.items)
+        .selectinload(ScmRetiroArmadoKgItem.unidad)
+        .selectinload(ScmUnidadFisicaKg.hijas)
+        .selectinload(ScmUnidadFisicaKg.articulo),
+    ).order_by(ScmRetiroArmadoKg.created_at.desc())
+    for retiro in session.scalars(retiro_query).all():
         try:
             for child in retiro.items:
-                _scope_unit(session, actor, child.unidad)
+                _scope_unit(session, actor, child.unidad, scope=scope)
             items.append(_delivery_payload(session, retiro))
         except ScmServiceError as error:
             if error.code in {"KG_UNIT_NOT_FOUND", "INVENTORY_SCOPE_FORBIDDEN"}:

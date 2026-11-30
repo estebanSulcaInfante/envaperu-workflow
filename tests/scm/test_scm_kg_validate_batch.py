@@ -16,8 +16,10 @@ from app.models.scm_catalogos import ScmCapacidad
 from app.models.scm_inventory_kg import ScmExistenciaMangaKg
 from app.models.scm_ot import ScmEtiquetaManga
 from app.services.scm_kg_custody_service import (
+    list_kg_retiros,
     resolve_kg_outgoing,
     validate_kg_outgoing_batch,
+    withdraw_kg_batch,
 )
 from app.services.scm_service_support import ScmServiceError
 from test_scm_kg_batch import _batch_ready
@@ -201,6 +203,36 @@ def test_validation_batch_prefetches_88_unique_direct_codes(app):
         # The common direct-code path performs one bulk identity lookup, not
         # one identity SELECT per unknown scan.
         assert len(selects) < 20
+
+
+def test_list_kg_retiros_reuses_scope_once_and_preserves_payload(app):
+    from unittest.mock import patch
+    from uuid import uuid4
+
+    with app.app_context():
+        actor, units = _batch_ready(app)
+        body = {
+            "items": [
+                {"unit_id": str(unit.id), "version": unit.version}
+                for unit in units
+            ],
+            "motivo_operativo": "Listado UAT",
+            "tenedor_fisico_id": actor.id,
+        }
+        withdraw_kg_batch(
+            db.session,
+            actor_id=actor.id,
+            operation_id=uuid4(),
+            data=body,
+        )
+        from app.services import scm_warehouse_scope_service as scope_service
+
+        with patch.object(scope_service, "warehouse_scope", wraps=scope_service.warehouse_scope) as scope:
+            listed = list_kg_retiros(db.session, actor_id=actor.id)
+
+        assert len(listed["items"]) == 2
+        assert all(len(item["items"]) == 1 for item in listed["items"])
+        assert scope.call_count == 1
 
 
 def test_http_validation_batch_rejects_invalid_shape_and_returns_88_rows(app, client):
