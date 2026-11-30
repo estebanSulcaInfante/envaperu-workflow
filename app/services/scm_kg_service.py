@@ -446,7 +446,7 @@ def _kg_row_metadata(session, rows):
             if chosen_color is None and not actual_colors and len(catalog_colors) == 1:
                 chosen_color = next(iter(catalog_colors))
             color_name, color_hex = chosen_color or (None, None)
-            mold_name = next(iter(actual_molds), None) if len(actual_molds) == 1 else None
+            mold_name = " · ".join(sorted(actual_molds)) if actual_molds else None
         else:
             piece_id = None
             piece_key = f"ARTICULO:{article_id}"

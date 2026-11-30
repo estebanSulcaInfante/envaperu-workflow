@@ -12,6 +12,8 @@ from app.models.scm_articulos import ScmArticulo
 from app.models.scm_inventory import ScmUbicacionInventario
 from app.models.scm_inventory_kg import ScmMovimientoInventarioKg, ScmSaldoInventarioKg
 from app.models.scm_inventory_operations import ScmAlmacen
+from app.models.producto import PiezaColor
+from app.models.scm_articulos import ScmArticuloPiezaColor
 from app.services.scm_kg_service import (
     KG_CLASSES,
     _kg_row_metadata,
@@ -59,7 +61,7 @@ def _write_sheet(workbook, title, headers, rows, table_name):
     return sheet
 
 
-def generate_kg_kardex_xlsx(session, *, actor_id):
+def generate_kg_kardex_xlsx(session, *, actor_id, pieza_id=None):
     """Build the complete scoped balances and movements workbook in memory."""
     from app.services.scm_service_support import load_actor
     from app.services.scm_warehouse_scope_service import warehouse_scope
@@ -72,6 +74,21 @@ def generate_kg_kardex_xlsx(session, *, actor_id):
         ScmArticulo.clase.in_(KG_CLASSES),
         ScmArticulo.unidad_inventario == "KG",
     ]
+    if pieza_id is not None:
+        try:
+            pieza_id = int(pieza_id)
+        except (TypeError, ValueError) as exc:
+            from app.services.scm_service_support import ScmServiceError
+            raise ScmServiceError("INVALID_PIEZA_ID", "pieza_id debe ser un entero.", status_code=422) from exc
+        if pieza_id <= 0:
+            from app.services.scm_service_support import ScmServiceError
+            raise ScmServiceError("INVALID_PIEZA_ID", "pieza_id debe ser positivo.", status_code=422)
+        piece_articles = (
+            select(ScmArticuloPiezaColor.articulo_id)
+            .join(PiezaColor, PiezaColor.sku == ScmArticuloPiezaColor.pieza_color_sku)
+            .where(PiezaColor.pieza_id == pieza_id)
+        )
+        conditions.append(ScmArticulo.id.in_(piece_articles))
     scoped = _scope_filter(scope, ScmArticulo.clase)
     if scoped is not None:
         conditions.append(scoped)
@@ -104,6 +121,8 @@ def generate_kg_kardex_xlsx(session, *, actor_id):
     ).mappings().all()
 
     movement_query, _ = _kg_movement_query(session, actor_id)
+    if pieza_id is not None:
+        movement_query = movement_query.where(ScmArticulo.id.in_(piece_articles))
     movements = session.scalars(
         movement_query
         .where(ScmArticulo.clase.in_(KG_CLASSES), ScmArticulo.unidad_inventario == "KG")
@@ -142,7 +161,7 @@ def generate_kg_kardex_xlsx(session, *, actor_id):
 
     balance_headers = [
         "almacen_id", "almacen_codigo", "almacen_nombre", "pieza_id", "pieza_clave",
-        "pieza_codigo", "pieza_nombre", "molde_nombre", "color_nombre", "color_hex", "saldo_id",
+        "pieza_codigo", "pieza_nombre", "Moldes registrados", "color_nombre", "color_hex", "saldo_id",
         "articulo_scm_id", "articulo_codigo", "articulo_nombre", "clase", "ubicacion_codigo",
         "ubicacion_nombre", "cantidad_fisica_kg", "cantidad_reservada_kg",
         "cantidad_no_disponible_kg", "cantidad_libre_kg", "cantidad_retirada_kg",
@@ -166,7 +185,7 @@ def generate_kg_kardex_xlsx(session, *, actor_id):
 
     movement_headers = [
         "almacen_id", "almacen_codigo", "almacen_nombre", "pieza_id", "pieza_clave",
-        "pieza_codigo", "pieza_nombre", "molde_nombre", "color_nombre", "color_hex", "movimiento_id", "saldo_id",
+        "pieza_codigo", "pieza_nombre", "Molde", "color_nombre", "color_hex", "movimiento_id", "saldo_id",
         "articulo_scm_id", "articulo_codigo", "articulo_nombre", "clase", "ubicacion_codigo", "tipo", "cantidad_delta_kg",
         "saldo_fisico_resultante_kg", "motivo", "referencia_tipo", "referencia_id",
         "actor_id", "operation_id", "created_at",

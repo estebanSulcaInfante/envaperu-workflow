@@ -155,7 +155,7 @@ def test_kardex_resumen_expone_catalogo_estable_y_exporta_todo(app, client, scm_
     saldo_sheet = workbook["Saldos"]
     headers_row = [cell.value for cell in saldo_sheet[1]]
     assert "pieza_id" in headers_row
-    assert "molde_nombre" in headers_row
+    assert "Moldes registrados" in headers_row
     assert "cantidad_fisica_kg" in headers_row
     assert saldo_sheet.max_row == 3
     kilos_column = headers_row.index("cantidad_fisica_kg") + 1

@@ -602,13 +602,17 @@ def inventario_explorador():
 def inventario_kardex_piezas_exportar():
     from app.services.scm_kg_export_service import XLSX_MIMETYPE, generate_kg_kardex_xlsx
 
-    workbook = generate_kg_kardex_xlsx(db.session, actor_id=_actor_id())
+    pieza_id = request.args.get("pieza_id")
+    workbook = generate_kg_kardex_xlsx(
+        db.session, actor_id=_actor_id(), pieza_id=pieza_id or None,
+    )
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M")
+    suffix = f"-pieza-{pieza_id}" if pieza_id else ""
     return send_file(
         workbook,
         mimetype=XLSX_MIMETYPE,
         as_attachment=True,
-        download_name=f"kardex-piezas-wip-{timestamp}.xlsx",
+        download_name=f"kardex-piezas-wip{suffix}-{timestamp}.xlsx",
     )
 
 
