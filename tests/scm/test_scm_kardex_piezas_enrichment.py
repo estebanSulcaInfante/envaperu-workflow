@@ -345,7 +345,7 @@ def test_kardex_movements_filter_by_lima_civil_date_before_count_and_paging(app,
 def test_kardex_movements_date_bounds_are_independent_and_exported(app, client, scm_config):
     actor_id, _, _, _ = _catalog_fixture(app)
     _set_kardex_movement_dates(app, [
-        datetime(2026, 11, 29, 5, 0, tzinfo=timezone.utc),
+        datetime(2026, 11, 30, 4, 59, tzinfo=timezone.utc),
         datetime(2026, 12, 1, 5, 0, tzinfo=timezone.utc),
     ])
     headers = _headers(actor_id)
@@ -368,7 +368,7 @@ def test_kardex_movements_date_bounds_are_independent_and_exported(app, client, 
     rows = list(workbook["Movimientos"].values)
     assert len(rows) == 2
     created_column = rows[0].index("Creado")
-    assert rows[1][created_column].startswith("2026-11-29T05:00:00")
+    assert rows[1][created_column] == "2026-11-29T23:59:00-05:00"
 
 
 def test_kardex_movements_reject_invalid_or_inverted_date_filters(app, client, scm_config):

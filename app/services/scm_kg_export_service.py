@@ -1,6 +1,8 @@
 """Workbook export for the protected piece/WIP KG subledger."""
 
+from datetime import timezone
 from io import BytesIO
+from zoneinfo import ZoneInfo
 
 from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill
@@ -24,6 +26,7 @@ from app.services.scm_kg_service import (
 
 
 XLSX_MIMETYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+LIMA = ZoneInfo("America/Lima")
 
 
 def _safe_text(value):
@@ -35,6 +38,15 @@ def _safe_text(value):
 
 def _as_float(value):
     return float(value or 0)
+
+
+def _lima_iso(value):
+    """Render movement timestamps in the civil timezone used by the API filter."""
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(LIMA).isoformat()
 
 
 def _write_sheet(workbook, title, headers, rows, table_name):
@@ -206,7 +218,7 @@ def _write_movements(workbook, session, actor_id, article_filter, filters, defau
             movement.saldo.articulo.nombre, movement.saldo.articulo.clase,
             movement.saldo.ubicacion.codigo, movement.tipo, movement.motivo,
             movement.referencia_tipo, movement.referencia_id, movement.actor_id,
-            str(movement.operation_id), movement.created_at.isoformat() if movement.created_at else None,
+            str(movement.operation_id), _lima_iso(movement.created_at),
         ])
 
     _write_sheet(workbook, "Movimientos", movement_headers, movement_values, "MovimientosKardex")
