@@ -569,6 +569,16 @@ def _movement_date_bounds(fecha_desde=None, fecha_hasta=None):
     return start, end
 
 
+def _movement_date_scope(fecha_desde=None, fecha_hasta=None):
+    if fecha_desde is None and fecha_hasta is None:
+        return None
+    _movement_date_bounds(fecha_desde, fecha_hasta)
+    return {
+        "fecha_desde": str(fecha_desde).strip() if fecha_desde is not None else None,
+        "fecha_hasta": str(fecha_hasta).strip() if fecha_hasta is not None else None,
+    }
+
+
 def kg_movement_selection(session, actor_id, query, location, sort, fecha_desde=None, fecha_hasta=None):
     movement = ScmMovimientoInventarioKg
     statement, scope = _kg_movement_query(session, actor_id)
@@ -597,12 +607,13 @@ def explore_kg_movements(session, *, actor_id, query=None, location=None, sort="
                           fecha_desde=None, fecha_hasta=None):
     movement = ScmMovimientoInventarioKg
     sort = str(sort).strip().upper()
+    date_scope = _movement_date_scope(fecha_desde, fecha_hasta)
     statement, scope, ordering = kg_movement_selection(
         session, actor_id, query, location, sort, fecha_desde=fecha_desde, fecha_hasta=fecha_hasta,
     )
     limit = _page_limit(limit)
     ledger = "MOVIMIENTOS_PIEZAS_WIP_KG"
-    decoded = _decode_inventory_cursor(cursor, ledger=ledger, sort=sort)
+    decoded = _decode_inventory_cursor(cursor, ledger=ledger, sort=sort, date_scope=date_scope)
     total = session.scalar(statement.with_only_columns(func.count(movement.id)))
     after = _cursor_condition(decoded, sort=sort, primary=movement.created_at, row_id=movement.id)
     if after is not None:
@@ -622,7 +633,10 @@ def explore_kg_movements(session, *, actor_id, query=None, location=None, sort="
     next_cursor = None
     if len(rows) > limit:
         last = visible[-1]
-        next_cursor = _encode_inventory_cursor(ledger=ledger, sort=sort, value=last.created_at.isoformat(), row_id=last.id)
+        next_cursor = _encode_inventory_cursor(
+            ledger=ledger, sort=sort, value=last.created_at.isoformat(), row_id=last.id,
+            date_scope=date_scope,
+        )
     return {
         "items": [kg_movement_payload(row, row_metadata.get(row.id)) for row in visible],
         "page": {"total": total, "limit": limit, "has_more": next_cursor is not None, "next_cursor": next_cursor},

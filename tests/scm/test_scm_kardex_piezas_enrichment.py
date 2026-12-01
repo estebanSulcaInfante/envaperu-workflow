@@ -400,3 +400,60 @@ def test_kardex_movements_reject_invalid_or_inverted_date_filters(app, client, s
     )
     assert upper_bound.status_code == 200
     assert upper_bound.get_json()["page"]["total"] == 2
+
+
+def test_kardex_movements_cursor_is_bound_to_date_range_and_legacy_unfiltered_survives(app, client, scm_config):
+    actor_id, _, _, _ = _catalog_fixture(app)
+    _set_kardex_movement_dates(app, [
+        datetime(2026, 11, 30, 5, 0, tzinfo=timezone.utc),
+        datetime(2026, 11, 30, 6, 0, tzinfo=timezone.utc),
+    ])
+    headers = _headers(actor_id)
+    first = client.get(
+        "/api/scm/v1/inventario/movimientos",
+        headers=headers,
+        query_string={
+            "unidad": "KG", "kardex": "PIEZAS_WIP", "limite": 1,
+            "fecha_desde": "2026-11-30", "fecha_hasta": "2026-11-30",
+        },
+    )
+    assert first.status_code == 200
+    cursor = first.get_json()["page"]["next_cursor"]
+    assert cursor
+
+    second = client.get(
+        "/api/scm/v1/inventario/movimientos",
+        headers=headers,
+        query_string={
+            "unidad": "KG", "kardex": "PIEZAS_WIP", "limite": 1,
+            "fecha_desde": "2026-11-30", "fecha_hasta": "2026-11-30", "cursor": cursor,
+        },
+    )
+    assert second.status_code == 200
+    assert len(second.get_json()["items"]) == 1
+
+    for changed_range in (
+        {"fecha_desde": "2026-11-29", "fecha_hasta": "2026-11-30"},
+        {},
+    ):
+        response = client.get(
+            "/api/scm/v1/inventario/movimientos",
+            headers=headers,
+            query_string={"unidad": "KG", "kardex": "PIEZAS_WIP", "limite": 1, "cursor": cursor, **changed_range},
+        )
+        assert response.status_code == 400
+        assert response.get_json()["error"]["code"] == "INVALID_INVENTORY_CURSOR"
+
+    legacy = client.get(
+        "/api/scm/v1/inventario/movimientos",
+        headers=headers,
+        query_string={"unidad": "KG", "kardex": "PIEZAS_WIP", "limite": 1},
+    )
+    assert legacy.status_code == 200
+    legacy_next = legacy.get_json()["page"]["next_cursor"]
+    assert legacy_next
+    assert client.get(
+        "/api/scm/v1/inventario/movimientos",
+        headers=headers,
+        query_string={"unidad": "KG", "kardex": "PIEZAS_WIP", "limite": 1, "cursor": legacy_next},
+    ).status_code == 200

@@ -73,15 +73,21 @@ def _page_limit(value):
     return parsed
 
 
-def _encode_inventory_cursor(*, ledger, sort, value, row_id):
-    raw = json.dumps({
+def _encode_inventory_cursor(*, ledger, sort, value, row_id, date_scope=None):
+    payload = {
         "v": 1, "ledger": ledger, "sort": sort,
         "value": str(value), "id": str(row_id),
-    }, separators=(",", ":")).encode("utf-8")
+    }
+    if date_scope:
+        payload.update({
+            "fecha_desde": date_scope.get("fecha_desde"),
+            "fecha_hasta": date_scope.get("fecha_hasta"),
+        })
+    raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
     return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
 
 
-def _decode_inventory_cursor(value, *, ledger, sort):
+def _decode_inventory_cursor(value, *, ledger, sort, date_scope=None):
     if not value:
         return None
     try:
@@ -93,6 +99,16 @@ def _decode_inventory_cursor(value, *, ledger, sort):
             or payload.get("sort") != sort
         ):
             raise ValueError("cursor scope mismatch")
+        has_date_scope = "fecha_desde" in payload or "fecha_hasta" in payload
+        if date_scope:
+            if (
+                not has_date_scope
+                or payload.get("fecha_desde") != date_scope.get("fecha_desde")
+                or payload.get("fecha_hasta") != date_scope.get("fecha_hasta")
+            ):
+                raise ValueError("cursor date scope mismatch")
+        elif has_date_scope:
+            raise ValueError("cursor date scope mismatch")
         if sort in {"FISICO_DESC", "LIBRE_DESC"}:
             Decimal(payload["value"])
         elif sort in {"ACTUALIZADO", "RECIENTES", "ANTIGUOS"}:
