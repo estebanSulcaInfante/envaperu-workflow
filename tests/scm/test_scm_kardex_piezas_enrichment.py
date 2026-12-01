@@ -307,3 +307,96 @@ def test_export_inventario_da_solo_mangas_con_filtros_de_habitacion(app, client,
         if expected == "A-1":
             assert rows[1][rows[0].index("Neto registrado (kg)")] == 5.8
             assert rows[1][rows[0].index("Neto observado en repesaje (kg)")] == 4.1
+
+
+def _set_kardex_movement_dates(app, dates):
+    from app.models.scm_inventory_kg import ScmMovimientoInventarioKg
+
+    with app.app_context():
+        movements = ScmMovimientoInventarioKg.query.order_by(ScmMovimientoInventarioKg.id).all()
+        for movement, value in zip(movements, dates):
+            movement.created_at = value
+        db.session.commit()
+
+
+def test_kardex_movements_filter_by_lima_civil_date_before_count_and_paging(app, client, scm_config):
+    actor_id, _, _, _ = _catalog_fixture(app)
+    _set_kardex_movement_dates(app, [
+        datetime(2026, 11, 30, 4, 59, tzinfo=timezone.utc),
+        datetime(2026, 11, 30, 5, 0, tzinfo=timezone.utc),
+    ])
+
+    response = client.get(
+        "/api/scm/v1/inventario/movimientos",
+        headers=_headers(actor_id),
+        query_string={
+            "unidad": "KG", "kardex": "PIEZAS_WIP", "fecha_desde": "2026-11-30",
+            "fecha_hasta": "2026-11-30", "limite": 1,
+        },
+    )
+
+    assert response.status_code == 200
+    payload = response.get_json()
+    assert payload["page"]["total"] == 1
+    assert len(payload["items"]) == 1
+    assert payload["items"][0]["created_at"].startswith("2026-11-30T05:00:00")
+
+
+def test_kardex_movements_date_bounds_are_independent_and_exported(app, client, scm_config):
+    actor_id, _, _, _ = _catalog_fixture(app)
+    _set_kardex_movement_dates(app, [
+        datetime(2026, 11, 29, 5, 0, tzinfo=timezone.utc),
+        datetime(2026, 12, 1, 5, 0, tzinfo=timezone.utc),
+    ])
+    headers = _headers(actor_id)
+
+    response = client.get(
+        "/api/scm/v1/inventario/movimientos",
+        headers=headers,
+        query_string={"unidad": "KG", "kardex": "PIEZAS_WIP", "fecha_desde": "2026-11-30"},
+    )
+    assert response.status_code == 200
+    assert response.get_json()["page"]["total"] == 1
+
+    exported = client.get(
+        "/api/scm/v1/inventario/kardex-piezas/exportar",
+        headers=headers,
+        query_string={"tabla": "movimientos", "fecha_hasta": "2026-11-30"},
+    )
+    assert exported.status_code == 200
+    workbook = load_workbook(BytesIO(exported.data), read_only=False)
+    rows = list(workbook["Movimientos"].values)
+    assert len(rows) == 2
+    created_column = rows[0].index("Creado")
+    assert rows[1][created_column].startswith("2026-11-29T05:00:00")
+
+
+def test_kardex_movements_reject_invalid_or_inverted_date_filters(app, client, scm_config):
+    actor_id, _, _, _ = _catalog_fixture(app)
+    headers = _headers(actor_id)
+    for params in (
+        {"fecha_desde": "2026-02-30"},
+        {"fecha_hasta": "2026-1-1"},
+        {"fecha_desde": "2026-12-02", "fecha_hasta": "2026-12-01"},
+    ):
+        response = client.get(
+            "/api/scm/v1/inventario/movimientos",
+            headers=headers,
+            query_string={"unidad": "KG", "kardex": "PIEZAS_WIP", **params},
+        )
+        assert response.status_code == 422
+
+        exported = client.get(
+            "/api/scm/v1/inventario/kardex-piezas/exportar",
+            headers=headers,
+            query_string={"tabla": "movimientos", **params},
+        )
+        assert exported.status_code == 422
+
+    upper_bound = client.get(
+        "/api/scm/v1/inventario/movimientos",
+        headers=headers,
+        query_string={"unidad": "KG", "kardex": "PIEZAS_WIP", "fecha_hasta": "9999-12-31"},
+    )
+    assert upper_bound.status_code == 200
+    assert upper_bound.get_json()["page"]["total"] == 2

@@ -161,6 +161,7 @@ def _write_movements(workbook, session, actor_id, article_filter, filters, defau
     location = ScmUbicacionInventario
     movement_query, _, ordering = kg_movement_selection(
         session, actor_id, filters.get("q"), filters.get("ubicacion"), filters.get("ordenar", default_sort),
+        fecha_desde=filters.get("fecha_desde"), fecha_hasta=filters.get("fecha_hasta"),
     )
     if article_filter is not None:
         movement_query = movement_query.where(article_filter)

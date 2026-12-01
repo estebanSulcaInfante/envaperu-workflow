@@ -3,8 +3,10 @@
 import hashlib
 import json
 import os
-from datetime import datetime, timezone
+import re
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import String, and_, cast, false, func, or_, select
 from sqlalchemy.orm import aliased
@@ -53,6 +55,8 @@ from app.services.scm_inventory_service import (
 
 
 KG_CLASSES = {CLASE_PIEZA_COLOR, CLASE_SUBENSAMBLE_WIP}
+LIMA = ZoneInfo("America/Lima")
+ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
 def kg_write_enabled():
@@ -519,7 +523,53 @@ def list_kg_movements(session, *, actor_id, limit=100):
     return {"items": [kg_movement_payload(item) for item in session.scalars(query).all()], "unidad": "KG", "unidad_inventario": "KG"}
 
 
-def kg_movement_selection(session, actor_id, query, location, sort):
+def _movement_date_bounds(fecha_desde=None, fecha_hasta=None):
+    """Return UTC bounds for inclusive civil dates in America/Lima."""
+    parsed = {}
+    for field, raw in (("fecha_desde", fecha_desde), ("fecha_hasta", fecha_hasta)):
+        if raw is None:
+            parsed[field] = None
+            continue
+        value = str(raw).strip()
+        if not ISO_DATE_RE.fullmatch(value):
+            raise ScmServiceError(
+                "INVALID_DATE",
+                f"{field} debe usar YYYY-MM-DD.",
+                status_code=422,
+                details={"field": field},
+            )
+        try:
+            parsed[field] = datetime.strptime(value, "%Y-%m-%d").date()
+        except ValueError as exc:
+            raise ScmServiceError(
+                "INVALID_DATE",
+                f"{field} debe usar una fecha válida.",
+                status_code=422,
+                details={"field": field},
+            ) from exc
+    if parsed["fecha_desde"] and parsed["fecha_hasta"] and parsed["fecha_desde"] > parsed["fecha_hasta"]:
+        raise ScmServiceError(
+            "INVALID_DATE_RANGE",
+            "fecha_desde no puede ser posterior a fecha_hasta.",
+            status_code=422,
+            details={"field": "fecha_desde"},
+        )
+    start = (
+        datetime.combine(parsed["fecha_desde"], datetime.min.time(), tzinfo=LIMA)
+        .astimezone(timezone.utc)
+        if parsed["fecha_desde"] else None
+    )
+    # There is no civil date after 9999-12-31; omitting the upper predicate is
+    # the inclusive equivalent and avoids overflowing date.max + one day.
+    end = None
+    if parsed["fecha_hasta"] and parsed["fecha_hasta"] != datetime.max.date():
+        end = datetime.combine(
+            parsed["fecha_hasta"] + timedelta(days=1), datetime.min.time(), tzinfo=LIMA,
+        ).astimezone(timezone.utc)
+    return start, end
+
+
+def kg_movement_selection(session, actor_id, query, location, sort, fecha_desde=None, fecha_hasta=None):
     movement = ScmMovimientoInventarioKg
     statement, scope = _kg_movement_query(session, actor_id)
     sort = str(sort).strip().upper()
@@ -528,6 +578,11 @@ def kg_movement_selection(session, actor_id, query, location, sort):
     statement = statement.where(ScmArticulo.clase.in_(KG_CLASSES), ScmArticulo.unidad_inventario == "KG")
     if location:
         statement = statement.where(ScmUbicacionInventario.codigo == location.strip().upper())
+    start, end = _movement_date_bounds(fecha_desde, fecha_hasta)
+    if start is not None:
+        statement = statement.where(movement.created_at >= start)
+    if end is not None:
+        statement = statement.where(movement.created_at < end)
     pattern = _search_pattern(query)
     if pattern:
         search_fields = (ScmArticulo.codigo, ScmArticulo.nombre, ScmUbicacionInventario.codigo,
@@ -538,10 +593,13 @@ def kg_movement_selection(session, actor_id, query, location, sort):
     return statement, scope, (chronological, movement.id.asc())
 
 
-def explore_kg_movements(session, *, actor_id, query=None, location=None, sort="RECIENTES", limit=25, cursor=None):
+def explore_kg_movements(session, *, actor_id, query=None, location=None, sort="RECIENTES", limit=25, cursor=None,
+                          fecha_desde=None, fecha_hasta=None):
     movement = ScmMovimientoInventarioKg
     sort = str(sort).strip().upper()
-    statement, scope, ordering = kg_movement_selection(session, actor_id, query, location, sort)
+    statement, scope, ordering = kg_movement_selection(
+        session, actor_id, query, location, sort, fecha_desde=fecha_desde, fecha_hasta=fecha_hasta,
+    )
     limit = _page_limit(limit)
     ledger = "MOVIMIENTOS_PIEZAS_WIP_KG"
     decoded = _decode_inventory_cursor(cursor, ledger=ledger, sort=sort)

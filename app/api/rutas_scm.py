@@ -644,6 +644,7 @@ def inventario_movimientos_listar():
                 db.session, actor_id=_actor_id(), query=request.args.get("q"),
                 location=request.args.get("ubicacion"), sort=request.args.get("ordenar", "RECIENTES"),
                 limit=request.args.get("limite", 25), cursor=request.args.get("cursor"),
+                fecha_desde=request.args.get("fecha_desde"), fecha_hasta=request.args.get("fecha_hasta"),
             ))
         return jsonify(list_kg_movements(
             db.session, actor_id=_actor_id(), limit=request.args.get("limite", 100),
