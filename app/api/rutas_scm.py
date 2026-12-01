@@ -215,6 +215,7 @@ from app.services.scm_inventory_opening_service import (
     submit_inventory_opening,
     update_inventory_opening,
 )
+from app.services.scm_inventario_inicial_service import list_initial_inventory
 from app.services.scm_material_execution_service import (
     confirm_premix,
     emit_reserved_material,
@@ -614,6 +615,14 @@ def inventario_kardex_piezas_exportar():
         as_attachment=True,
         download_name=f"kardex-piezas-wip{suffix}-{timestamp}.xlsx",
     )
+
+
+@scm_bp.get("/inventario/kardex-piezas/inventario-inicial")
+def inventario_kardex_piezas_inventario_inicial():
+    return jsonify(list_initial_inventory(
+        db.session,
+        actor_id=_actor_id(),
+    ))
 
 
 @scm_bp.get("/inventario/movimientos")

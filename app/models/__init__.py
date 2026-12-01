@@ -222,6 +222,10 @@ from app.models.scm_postpesaje_reprint import (
 )
 from app.models.scm_pesaje_historico import ScmPesajeHistoricoDocumental
 from app.models.scm_manga_historica import ScmMangaHistorica
+from app.models.scm_inventario_inicial import (
+    ScmInventarioInicialManga,
+    ScmInventarioInicialPendiente,
+)
 from app.models.scm_correccion_reporte_retiro_kg import ScmCorreccionReporteRetiroKg
 from app.models.scm_mn31 import ScmClienteMn31, ScmMn31LoteAsignacion
 from app.models.scm_quality import ScmVisitaCalidad

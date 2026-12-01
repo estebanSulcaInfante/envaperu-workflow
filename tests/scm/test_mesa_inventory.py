@@ -66,6 +66,7 @@ def _close_full_walk(actor_id, existing=()):
     zones = (
         "Z-ALMACEN-PIEZAS", "Z-ALMACEN-ARMADO-3P",
         "Z-ALMACEN-LLANTAS-3P", "Z-ALMACEN-ARMADO-4P",
+        "Z-CUARTO-BALDES-3P",
     )
     covered = set()
     for session_id, zone in existing:
@@ -99,10 +100,11 @@ def _legacy_no_habida(session_id, code, actor_id):
 def test_rooms_keep_count_ids_and_print_the_correct_floor(app, mesa_actor):
     actor_id, article_id = mesa_actor
     rooms = {
-        "Z-ALMACEN-PIEZAS": "Almacén de piezas general",
+        "Z-ALMACEN-PIEZAS": "Almacén general de piezas – 1.er piso",
         "Z-ALMACEN-ARMADO-3P": "Almacén de armado – 2.º piso",
-        "Z-ALMACEN-LLANTAS-3P": "Almacén de llantas – 2.º piso",
-        "Z-ALMACEN-ARMADO-4P": "Almacén de armado – 3.er piso",
+        "Z-ALMACEN-LLANTAS-3P": "Cuarto de llantas – 2.º piso",
+        "Z-ALMACEN-ARMADO-4P": "Almacén del 3.er piso",
+        "Z-CUARTO-BALDES-3P": "Cuarto de baldes – 3.er piso",
     }
     with app.app_context():
         for read in (vista_state, vista_state_conteo):
@@ -162,7 +164,7 @@ def test_faltante_is_blocked_until_all_zone_sessions_are_closed(app, mesa_actor)
         code = old["codigo"]
         _call(actor_id, "POST", "/pesajes", {"codigo": code, "bruto": "5.000", "tara": "1.000", "captura": _capture(code, 5), "clave": "weight-partial"})
         _call(actor_id, "POST", "/confirmaciones", {"codigo": code, "motivo": "Confirmación", "clave": "confirm-partial"})
-        for index, zone in enumerate(("Z-ALMACEN-PIEZAS", "Z-ALMACEN-ARMADO-3P", "Z-ALMACEN-LLANTAS-3P", "Z-ALMACEN-ARMADO-4P")):
+        for index, zone in enumerate(("Z-ALMACEN-PIEZAS", "Z-ALMACEN-ARMADO-3P", "Z-ALMACEN-LLANTAS-3P", "Z-ALMACEN-ARMADO-4P", "Z-CUARTO-BALDES-3P")):
             opened, _ = _call(actor_id, "POST", "/sesiones", {"zona": zone, "clave": f"partial-{index}"})
             _call(actor_id, "POST", f"/sesiones/{opened['id']}/cerrar", {})
         with pytest.raises(ScmServiceError) as error:
@@ -264,7 +266,7 @@ def test_faltante_and_reappearance_project_one_negative_and_one_new_positive(app
         _call(actor_id, "POST", "/pesajes", {"codigo": code, "bruto": "5.000", "tara": "1.000", "captura": _capture(code, 5), "clave": "weight-2"})
         _call(actor_id, "POST", "/confirmaciones", {"codigo": code, "motivo": "Confirmación", "clave": "confirm-2"})
         _close_full_walk(actor_id, ((session["id"], "Z-ALMACEN-PIEZAS"),))
-        zones = ("Z-ALMACEN-PIEZAS", "Z-ALMACEN-ARMADO-3P", "Z-ALMACEN-LLANTAS-3P", "Z-ALMACEN-ARMADO-4P")
+        zones = ("Z-ALMACEN-PIEZAS", "Z-ALMACEN-ARMADO-3P", "Z-ALMACEN-LLANTAS-3P", "Z-ALMACEN-ARMADO-4P", "Z-CUARTO-BALDES-3P")
         for index, zone in enumerate(zones):
             named, _ = _call(actor_id, "POST", "/sesiones", {
                 "nombre": "Conteo pieza de prueba",
@@ -320,6 +322,7 @@ def test_second_review_cycle_after_hallazgo_keeps_prior_invalidated_token(app, m
     zones = (
         "Z-ALMACEN-PIEZAS", "Z-ALMACEN-ARMADO-3P",
         "Z-ALMACEN-LLANTAS-3P", "Z-ALMACEN-ARMADO-4P",
+        "Z-CUARTO-BALDES-3P",
     )
     with app.app_context():
         old, _ = _call(actor_id, "POST", "/antiguas", {
@@ -421,7 +424,7 @@ def test_revision_queue_only_contains_current_no_habidas_and_discards_later_hall
             "codigo": code, "motivo": "Confirmación", "clave": "confirm-stale-1",
         })
         _close_full_walk(actor_id)
-        zones = ("Z-ALMACEN-PIEZAS", "Z-ALMACEN-ARMADO-3P", "Z-ALMACEN-LLANTAS-3P", "Z-ALMACEN-ARMADO-4P")
+        zones = ("Z-ALMACEN-PIEZAS", "Z-ALMACEN-ARMADO-3P", "Z-ALMACEN-LLANTAS-3P", "Z-ALMACEN-ARMADO-4P", "Z-CUARTO-BALDES-3P")
         for index, zone in enumerate(zones):
             named, _ = _call(actor_id, "POST", "/sesiones", {
                 "nombre": "Conteo para revisión", "piezas": ["Pieza Mesa de prueba"],

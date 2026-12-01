@@ -351,7 +351,7 @@ def test_revision_approval_post_mixed_scope_denial_and_idempotent_replay(app, re
         missing = opened["esperadas"][1]
         call(requester, "POST", f"/sesiones/{opened['id']}/lecturas", {"codigo": found, "zona": ZONE})
         call(requester, "POST", f"/sesiones/{opened['id']}/cerrar", {"marcar_no_habidas": True, "no_habidas": [missing], "cobertura": True})
-        _coverage_closes(requester, ["Tapa"], [OTHER_ZONE, "Z-ALMACEN-LLANTAS-3P", "Z-ALMACEN-ARMADO-4P"], prefix="approve-cover")
+        _coverage_closes(requester, ["Tapa"], [OTHER_ZONE, "Z-ALMACEN-LLANTAS-3P", "Z-ALMACEN-ARMADO-4P", "Z-CUARTO-BALDES-3P"], prefix="approve-cover")
         detail = vista_revision_sesion(db.session, approver, opened["id"])
         body = {"version_revision": detail["version_revision"], "codigos": [missing], "motivo": "Faltante validado", "cobertura": True, "movimientos_revisados": True, "busqueda": True}
         with pytest.raises(ScmServiceError) as error:
@@ -411,7 +411,7 @@ def test_revision_approval_accepts_optional_note_without_manual_attestations(app
         found, missing = "CENTRAL-TAPA-VERDE", "CENTRAL-TAPA-AZUL"
         call(requester, "POST", f"/sesiones/{opened['id']}/lecturas", {"codigo": found, "zona": ZONE})
         call(requester, "POST", f"/sesiones/{opened['id']}/cerrar", {"marcar_no_habidas": True, "no_habidas": [missing], "cobertura": True})
-        _coverage_closes(requester, ["Tapa"], [OTHER_ZONE, "Z-ALMACEN-LLANTAS-3P", "Z-ALMACEN-ARMADO-4P"], prefix="approve-optional-cover")
+        _coverage_closes(requester, ["Tapa"], [OTHER_ZONE, "Z-ALMACEN-LLANTAS-3P", "Z-ALMACEN-ARMADO-4P", "Z-CUARTO-BALDES-3P"], prefix="approve-optional-cover")
         detail = vista_revision_sesion(db.session, approver, opened["id"])
         missing_row = next(row for row in detail["mangas"] if row["codigo"] == missing)
         assert {"bruto_kg", "neto_kg", "fuente_medicion"} <= missing_row.keys()
@@ -503,7 +503,7 @@ def test_review_requires_coverage_and_checks_movements_by_sleeve(app, review_act
             return next(row for row in review["mangas"] if row["codigo"] == missing)
         blocked = inspected()
         assert blocked["bloquea_sesion"] and "Falta completar el recorrido" in blocked["motivo_bloqueo"]
-        _coverage_closes(requester, ["Tapa"], [OTHER_ZONE, "Z-ALMACEN-LLANTAS-3P", "Z-ALMACEN-ARMADO-4P"], prefix="complete-piece")
+        _coverage_closes(requester, ["Tapa"], [OTHER_ZONE, "Z-ALMACEN-LLANTAS-3P", "Z-ALMACEN-ARMADO-4P", "Z-CUARTO-BALDES-3P"], prefix="complete-piece")
         assert inspected()["aprobable"]
         unit = ScmUnidadFisicaKg.query.filter_by(codigo=missing).one()
         saldo = db.session.get(ScmSaldoInventarioKg, unit.saldo_id)
@@ -835,7 +835,7 @@ def test_review_preserves_found_and_missing_when_approving_a_reweigh_and_a_loss(
         call(requester, "POST", f"/sesiones/{session_id}/cerrar", {
             "marcar_no_habidas": True, "no_habidas": [missing], "cobertura": True,
         })
-        _coverage_closes(requester, ["Tapa"], [OTHER_ZONE, "Z-ALMACEN-LLANTAS-3P", "Z-ALMACEN-ARMADO-4P"], prefix="mixed-weigh")
+        _coverage_closes(requester, ["Tapa"], [OTHER_ZONE, "Z-ALMACEN-LLANTAS-3P", "Z-ALMACEN-ARMADO-4P", "Z-CUARTO-BALDES-3P"], prefix="mixed-weigh")
         detail = vista_revision_sesion(db.session, approver, session_id)
         call(approver, "POST", f"/revision/sesiones/{session_id}/aprobar", {
             "version_revision": detail["version_revision"], "codigos": [missing, reweighed.codigo],
