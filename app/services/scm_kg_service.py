@@ -519,15 +519,12 @@ def list_kg_movements(session, *, actor_id, limit=100):
     return {"items": [kg_movement_payload(item) for item in session.scalars(query).all()], "unidad": "KG", "unidad_inventario": "KG"}
 
 
-def explore_kg_movements(session, *, actor_id, query=None, location=None, sort="RECIENTES", limit=25, cursor=None):
+def kg_movement_selection(session, actor_id, query, location, sort):
     movement = ScmMovimientoInventarioKg
     statement, scope = _kg_movement_query(session, actor_id)
     sort = str(sort).strip().upper()
     if sort not in {"RECIENTES", "ANTIGUOS"}:
         raise ScmServiceError("INVALID_INVENTORY_SORT", "Orden de movimientos no válido.", status_code=400)
-    limit = _page_limit(limit)
-    ledger = "MOVIMIENTOS_PIEZAS_WIP_KG"
-    decoded = _decode_inventory_cursor(cursor, ledger=ledger, sort=sort)
     statement = statement.where(ScmArticulo.clase.in_(KG_CLASSES), ScmArticulo.unidad_inventario == "KG")
     if location:
         statement = statement.where(ScmUbicacionInventario.codigo == location.strip().upper())
@@ -537,12 +534,22 @@ def explore_kg_movements(session, *, actor_id, query=None, location=None, sort="
                          ScmUbicacionInventario.nombre, movement.tipo, func.replace(movement.tipo, "_", " "),
                          movement.motivo, movement.referencia_id)
         statement = statement.where(or_(*(field.ilike(pattern, escape="\\") for field in search_fields)))
+    chronological = movement.created_at.desc() if sort == "RECIENTES" else movement.created_at.asc()
+    return statement, scope, (chronological, movement.id.asc())
+
+
+def explore_kg_movements(session, *, actor_id, query=None, location=None, sort="RECIENTES", limit=25, cursor=None):
+    movement = ScmMovimientoInventarioKg
+    sort = str(sort).strip().upper()
+    statement, scope, ordering = kg_movement_selection(session, actor_id, query, location, sort)
+    limit = _page_limit(limit)
+    ledger = "MOVIMIENTOS_PIEZAS_WIP_KG"
+    decoded = _decode_inventory_cursor(cursor, ledger=ledger, sort=sort)
     total = session.scalar(statement.with_only_columns(func.count(movement.id)))
     after = _cursor_condition(decoded, sort=sort, primary=movement.created_at, row_id=movement.id)
     if after is not None:
         statement = statement.where(after)
-    chronological = movement.created_at.desc() if sort == "RECIENTES" else movement.created_at.asc()
-    rows = session.scalars(statement.order_by(chronological, movement.id.asc()).limit(limit + 1)).all()
+    rows = session.scalars(statement.order_by(*ordering).limit(limit + 1)).all()
     visible = rows[:limit]
     row_metadata = _kg_movement_row_metadata(session, [
         {
@@ -565,7 +572,7 @@ def explore_kg_movements(session, *, actor_id, query=None, location=None, sort="
     }
 
 
-def explore_kg_balances(session, *, actor_id, query=None, location=None, warehouse_id=None, stock_filter="TODOS", sort="CODIGO", limit=25, cursor=None):
+def kg_balance_selection(session, actor_id, query, location, warehouse_id, stock_filter, sort):
     from app.services.scm_service_support import load_actor
     from app.services.scm_warehouse_scope_service import warehouse_scope
     load_actor(session, actor_id, capability="INVENTARIO_VER")
@@ -575,8 +582,6 @@ def explore_kg_balances(session, *, actor_id, query=None, location=None, warehou
     stock_filter = str(stock_filter or "TODOS").strip().upper()
     if stock_filter not in INVENTORY_STOCK_FILTERS:
         raise ScmServiceError("INVALID_INVENTORY_FILTER", "disponibilidad no es valida.", status_code=400)
-    safe_limit = _page_limit(limit)
-    decoded_cursor = _decode_inventory_cursor(cursor, ledger="PIEZAS_WIP_KG", sort=sort)
     scope = warehouse_scope(session, actor_id=actor_id)
     free = ScmSaldoInventarioKg.cantidad_fisica_kg - ScmSaldoInventarioKg.cantidad_reservada_kg - ScmSaldoInventarioKg.cantidad_no_disponible_kg
     conditions = [ScmArticulo.clase.in_(sorted(KG_CLASSES)), ScmArticulo.unidad_inventario == "KG"]
@@ -612,6 +617,17 @@ def explore_kg_balances(session, *, actor_id, query=None, location=None, warehou
         updated=ScmSaldoInventarioKg.updated_at,
         row_id=ScmSaldoInventarioKg.id,
     )
+    return conditions, scope, primary, ordering, free
+
+
+def explore_kg_balances(session, *, actor_id, query=None, location=None, warehouse_id=None, stock_filter="TODOS", sort="CODIGO", limit=25, cursor=None):
+    sort = str(sort or "CODIGO").strip().upper()
+    stock_filter = str(stock_filter or "TODOS").strip().upper()
+    conditions, scope, primary, ordering, free = kg_balance_selection(
+        session, actor_id, query, location, warehouse_id, stock_filter, sort,
+    )
+    safe_limit = _page_limit(limit)
+    decoded_cursor = _decode_inventory_cursor(cursor, ledger="PIEZAS_WIP_KG", sort=sort)
     page_after = _cursor_condition(
         decoded_cursor,
         sort=sort,

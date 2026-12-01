@@ -260,3 +260,50 @@ def test_kardex_export_sin_filas_conserva_dos_hojas_sin_filtros(app, client, scm
     assert not _worksheet_has_filter(response.data, 1)
     assert not _worksheet_has_filter(response.data, 2)
     assert _workbook_defined_names(response.data) == []
+
+
+def test_descargas_por_tabla_respetan_busqueda_ubicacion_y_disponibilidad(app, client, scm_config):
+    actor_id, _, _, _ = _catalog_fixture(app)
+    headers = _headers(actor_id)
+    url = "/api/scm/v1/inventario/kardex-piezas/exportar"
+    for table, sheet in (("saldos", "Saldos"), ("movimientos", "Movimientos")):
+        response = client.get(url, headers=headers, query_string={
+            "tabla": table, "q": "WIP-KARDEX-001", "ubicacion": "PZ-KARDEX-A1",
+        })
+        assert response.status_code == 200
+        workbook = load_workbook(BytesIO(response.data))
+        assert workbook.sheetnames == [sheet]
+        rows = list(workbook.active.values)
+        assert len(rows) == 2
+        assert rows[1][rows[0].index("Código artículo")] == "WIP-KARDEX-001"
+        assert "Color" in rows[0]
+        assert table in response.headers["Content-Disposition"]
+    empty = client.get(url, headers=headers, query_string={"tabla": "saldos", "disponibilidad": "RESERVADO"})
+    assert empty.status_code == 200
+    assert load_workbook(BytesIO(empty.data)).active.max_row == 1
+    assert client.get(url, headers=headers, query_string={"tabla": "cualquiera"}).status_code == 400
+
+
+def test_export_inventario_da_solo_mangas_con_filtros_de_habitacion(app, client, scm_config, monkeypatch):
+    actor_id, _, _, _ = _catalog_fixture(app)
+    from app.services import scm_inventario_inicial_service as physical
+    monkeypatch.setattr(physical, "list_physical_inventory", lambda session, actor_id: {
+        "items": [
+            {"manga": "A-1", "zona_codigo": "P2", "pieza": "Tapa", "origen": "Conteo C66",
+             "neto_kg": "4.1", "neto_observado_kg": "4.1", "neto_kardex_kg": "5.8", "estado_repesaje": "PENDIENTE"},
+            {"manga": "A-2", "zona_codigo": "P3", "pieza": "Tapa"},
+            {"manga": "A-3", "zona_codigo": None, "pieza": "Punta"},
+        ], "pendientes": [{"pieza": "Punta"}], "zonas": [],
+    }, raising=False)
+    for zone, query, expected in (("P2", "tapa", "A-1"), ("SIN_ZONA", "punta", "A-3")):
+        reply = client.get("/api/scm/v1/inventario/kardex-piezas/exportar", headers=_headers(actor_id),
+                           query_string={"tabla": "inventario", "zona": zone, "q": query})
+        assert reply.status_code == 200
+        book = load_workbook(BytesIO(reply.data))
+        assert book.sheetnames == ["Inventario por habitación"]
+        rows = list(book.active.values)
+        assert len(rows) == 2
+        assert rows[1][rows[0].index("Manga")] == expected
+        if expected == "A-1":
+            assert rows[1][rows[0].index("Neto registrado (kg)")] == 5.8
+            assert rows[1][rows[0].index("Neto observado en repesaje (kg)")] == 4.1

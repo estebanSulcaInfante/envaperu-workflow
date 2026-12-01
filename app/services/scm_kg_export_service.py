@@ -10,16 +10,16 @@ from sqlalchemy import select
 
 from app.models.scm_articulos import ScmArticulo
 from app.models.scm_inventory import ScmUbicacionInventario
-from app.models.scm_inventory_kg import ScmMovimientoInventarioKg, ScmSaldoInventarioKg
+from app.models.scm_inventory_kg import ScmSaldoInventarioKg
 from app.models.scm_inventory_operations import ScmAlmacen
 from app.models.producto import PiezaColor
 from app.models.scm_articulos import ScmArticuloPiezaColor
+from app.services.scm_service_support import ScmServiceError, load_actor
 from app.services.scm_kg_service import (
-    KG_CLASSES,
     _kg_row_metadata,
     _kg_movement_row_metadata,
-    _kg_movement_query,
-    _scope_filter,
+    kg_balance_selection,
+    kg_movement_selection,
 )
 
 
@@ -61,59 +61,43 @@ def _write_sheet(workbook, title, headers, rows, table_name):
     return sheet
 
 
-def generate_kg_kardex_xlsx(session, *, actor_id, pieza_id=None, _snapshot=False):
-    """Build the complete scoped balances and movements workbook in memory."""
-    if not _snapshot:
-        bind = session.get_bind()
-        if bind.dialect.name == "postgresql":
-            from sqlalchemy.orm import Session
-            reader = Session(bind=bind.execution_options(isolation_level="REPEATABLE READ"))
-            try:
-                return generate_kg_kardex_xlsx(
-                    reader, actor_id=actor_id, pieza_id=pieza_id, _snapshot=True,
-                )
-            finally:
-                reader.close()
-    from app.services.scm_service_support import load_actor
-    from app.services.scm_warehouse_scope_service import warehouse_scope
+def _article_selector(pieza_id):
+    if pieza_id is None:
+        return None
+    selector = str(pieza_id).strip().upper()
+    if ":" in selector:
+        selector_kind, selector_value = selector.split(":", 1)
+    else:
+        selector_kind, selector_value = "PIEZA", selector
+    try:
+        selector_number = int(selector_value)
+    except (TypeError, ValueError) as exc:
+        raise ScmServiceError("INVALID_PIEZA_ID", "pieza_id debe ser un identificador PIEZA/WIP/ARTICULO válido.", status_code=422) from exc
+    if selector_number <= 0 or selector_kind not in {"PIEZA", "WIP", "ARTICULO"}:
+        raise ScmServiceError("INVALID_PIEZA_ID", "pieza_id debe ser un identificador PIEZA/WIP/ARTICULO válido.", status_code=422)
+    if selector_kind == "PIEZA":
+        piece_articles = (
+            select(ScmArticuloPiezaColor.articulo_id)
+            .join(PiezaColor, PiezaColor.sku == ScmArticuloPiezaColor.pieza_color_sku)
+            .where(PiezaColor.pieza_id == selector_number)
+        )
+        article_filter = ScmArticulo.id.in_(piece_articles)
+    elif selector_kind == "WIP":
+        article_filter = (ScmArticulo.id == selector_number) & (ScmArticulo.clase == "SUBENSAMBLE_WIP")
+    else:
+        article_filter = ScmArticulo.id == selector_number
+    return article_filter
 
-    load_actor(session, actor_id, capability="INVENTARIO_VER")
-    scope = warehouse_scope(session, actor_id=actor_id)
+
+def _write_balances(workbook, session, actor_id, article_filter, filters):
     balance = ScmSaldoInventarioKg
     location = ScmUbicacionInventario
-    conditions = [
-        ScmArticulo.clase.in_(KG_CLASSES),
-        ScmArticulo.unidad_inventario == "KG",
-    ]
-    article_filter = None
-    if pieza_id is not None:
-        from app.services.scm_service_support import ScmServiceError
-        selector = str(pieza_id).strip().upper()
-        if ":" in selector:
-            selector_kind, selector_value = selector.split(":", 1)
-        else:
-            selector_kind, selector_value = "PIEZA", selector
-        try:
-            selector_number = int(selector_value)
-        except (TypeError, ValueError) as exc:
-            raise ScmServiceError("INVALID_PIEZA_ID", "pieza_id debe ser un identificador PIEZA/WIP/ARTICULO válido.", status_code=422) from exc
-        if selector_number <= 0 or selector_kind not in {"PIEZA", "WIP", "ARTICULO"}:
-            raise ScmServiceError("INVALID_PIEZA_ID", "pieza_id debe ser un identificador PIEZA/WIP/ARTICULO válido.", status_code=422)
-        if selector_kind == "PIEZA":
-            piece_articles = (
-                select(ScmArticuloPiezaColor.articulo_id)
-                .join(PiezaColor, PiezaColor.sku == ScmArticuloPiezaColor.pieza_color_sku)
-                .where(PiezaColor.pieza_id == selector_number)
-            )
-            article_filter = ScmArticulo.id.in_(piece_articles)
-        elif selector_kind == "WIP":
-            article_filter = (ScmArticulo.id == selector_number) & (ScmArticulo.clase == "SUBENSAMBLE_WIP")
-        else:
-            article_filter = ScmArticulo.id == selector_number
+    conditions, _, _, ordering, _ = kg_balance_selection(
+        session, actor_id, filters.get("q"), filters.get("ubicacion"), filters.get("almacen_id"),
+        filters.get("disponibilidad", "TODOS"), filters.get("ordenar", "CODIGO"),
+    )
+    if article_filter is not None:
         conditions.append(article_filter)
-    scoped = _scope_filter(scope, ScmArticulo.clase)
-    if scoped is not None:
-        conditions.append(scoped)
     balance_rows = session.execute(
         select(
             balance.id.label("balance_id"),
@@ -139,48 +123,14 @@ def generate_kg_kardex_xlsx(session, *, actor_id, pieza_id=None, _snapshot=False
         .join(location, location.id == balance.ubicacion_id)
         .outerjoin(ScmAlmacen, ScmAlmacen.id == location.almacen_id)
         .where(*conditions)
-        .order_by(ScmArticulo.codigo, location.codigo, balance.id)
+        .order_by(*ordering)
     ).mappings().all()
 
-    movement_query, _ = _kg_movement_query(session, actor_id)
-    if article_filter is not None:
-        movement_query = movement_query.where(article_filter)
-    movements = session.scalars(
-        movement_query
-        .where(ScmArticulo.clase.in_(KG_CLASSES), ScmArticulo.unidad_inventario == "KG")
-        .order_by(ScmMovimientoInventarioKg.created_at.asc(), ScmMovimientoInventarioKg.id.asc())
-    ).all()
-    warehouse_by_location = {
-        row["location_id"]: row
-        for row in session.execute(
-            select(
-                location.id.label("location_id"), location.almacen_id,
-                ScmAlmacen.codigo.label("warehouse_code"),
-                ScmAlmacen.nombre.label("warehouse_name"),
-            )
-            .select_from(location)
-            .outerjoin(ScmAlmacen, ScmAlmacen.id == location.almacen_id)
-            .where(location.id.in_({movement.saldo.ubicacion_id for movement in movements}))
-        ).mappings()
-    } if movements else {}
-
-    all_metadata_rows = [
-        {
-            "row_key": row["balance_id"], "balance_id": row["balance_id"],
-            "article_id": row["article_id"], "class_name": row["class_name"],
-            "article_name": row["article_name"],
-        }
+    balance_metadata = _kg_row_metadata(session, [
+        {"row_key": row["balance_id"], "balance_id": row["balance_id"], "article_id": row["article_id"],
+         "class_name": row["class_name"], "article_name": row["article_name"]}
         for row in balance_rows
-    ]
-    all_metadata_rows.extend({
-        "row_key": movement.id, "movement_id": movement.id,
-        "article_id": movement.saldo.articulo_scm_id,
-        "class_name": movement.saldo.articulo.clase,
-        "article_name": movement.saldo.articulo.nombre,
-    } for movement in movements)
-    balance_metadata = _kg_row_metadata(session, all_metadata_rows[:len(balance_rows)])
-    movement_metadata = _kg_movement_row_metadata(session, all_metadata_rows[len(balance_rows):])
-
+    ])
     balance_headers = [
         "Almacén", "Pieza ID", "Pieza", "Moldes registrados", "Color", "Color HEX",
         "Físico (kg)", "Reservado (kg)", "No disponible (kg)", "Libre (kg)",
@@ -204,6 +154,36 @@ def generate_kg_kardex_xlsx(session, *, actor_id, pieza_id=None, _snapshot=False
             row["updated_at"].isoformat() if row["updated_at"] else None,
         ])
 
+    _write_sheet(workbook, "Saldos", balance_headers, balance_values, "SaldosKardex")
+
+
+def _write_movements(workbook, session, actor_id, article_filter, filters, default_sort):
+    location = ScmUbicacionInventario
+    movement_query, _, ordering = kg_movement_selection(
+        session, actor_id, filters.get("q"), filters.get("ubicacion"), filters.get("ordenar", default_sort),
+    )
+    if article_filter is not None:
+        movement_query = movement_query.where(article_filter)
+    movements = session.scalars(movement_query.order_by(*ordering)).all()
+    warehouse_by_location = {
+        row["location_id"]: row
+        for row in session.execute(
+            select(
+                location.id.label("location_id"), location.almacen_id,
+                ScmAlmacen.codigo.label("warehouse_code"),
+                ScmAlmacen.nombre.label("warehouse_name"),
+            )
+            .select_from(location)
+            .outerjoin(ScmAlmacen, ScmAlmacen.id == location.almacen_id)
+            .where(location.id.in_({movement.saldo.ubicacion_id for movement in movements}))
+        ).mappings()
+    } if movements else {}
+
+    movement_metadata = _kg_movement_row_metadata(session, [
+        {"row_key": movement.id, "movement_id": movement.id, "article_id": movement.saldo.articulo_scm_id,
+         "class_name": movement.saldo.articulo.clase, "article_name": movement.saldo.articulo.nombre}
+        for movement in movements
+    ])
     movement_headers = [
         "Almacén", "Pieza ID", "Pieza", "Molde", "Color", "Color HEX",
         "Cantidad (kg)", "Saldo resultante (kg)", "Código pieza", "Clave pieza", "Movimiento ID",
@@ -228,10 +208,64 @@ def generate_kg_kardex_xlsx(session, *, actor_id, pieza_id=None, _snapshot=False
             str(movement.operation_id), movement.created_at.isoformat() if movement.created_at else None,
         ])
 
+    _write_sheet(workbook, "Movimientos", movement_headers, movement_values, "MovimientosKardex")
+
+
+def _write_physical_inventory(workbook, session, actor_id, filters):
+    from app.services.scm_inventario_inicial_service import list_physical_inventory
+
+    data = list_physical_inventory(session, actor_id=actor_id)
+    zone = filters.get("zona")
+    query = (filters.get("q") or "").strip().lower()
+    search_keys = ("manga", "of", "ot", "pieza", "color", "zona_codigo", "zona", "custodia", "estado", "origen",
+                   "custodia_nombre", "estado_nombre", "origen_nombre")
+    headers = ["Manga", "OF", "OT", "Pieza", "Color", "Habitación", "Origen", "Última observación",
+               "Fecha de pesaje", "Neto registrado (kg)", "Disponible (kg)", "Estado de inventario", "Custodia",
+               "Estado de repesaje", "Neto observado en repesaje (kg)"]
+    rows = []
+    for item in data["items"]:
+        if zone and (item.get("zona_codigo") or "SIN_ZONA") != zone:
+            continue
+        if query and query not in " ".join(str(item[key]) for key in search_keys if item.get(key)).lower():
+            continue
+        registered = item.get("neto_kardex_kg")
+        if registered is None:
+            registered = item.get("neto_kg")
+        rows.append([
+            item["manga"], item.get("of"), item.get("ot"), item.get("pieza"), item.get("color"),
+            item.get("zona") or item.get("zona_codigo") or "Zona por confirmar", item.get("origen_nombre") or item.get("origen"),
+            item.get("fecha_observacion"), item.get("fecha_pesaje"),
+            _as_float(registered) if registered is not None else None,
+            _as_float(item["disponible_kg"]) if item.get("disponible_kg") is not None else None,
+            item.get("estado_nombre") or item.get("estado"), item.get("custodia_nombre") or item.get("custodia"),
+            (item.get("estado_repesaje") or "").capitalize() or None,
+            _as_float(item["neto_observado_kg"]) if item.get("neto_observado_kg") is not None else None,
+        ])
+    _write_sheet(workbook, "Inventario por habitación", headers, rows, "InventarioPorHabitacion")
+
+
+def generate_kg_kardex_xlsx(session, *, actor_id, pieza_id=None, table=None, filters=None, _snapshot=False):
+    """Export the selected table, or the original combined ledger for legacy API callers."""
+    if not _snapshot and session.get_bind().dialect.name == "postgresql":
+        from sqlalchemy.orm import Session
+        bind = session.get_bind().execution_options(isolation_level="REPEATABLE READ")
+        with Session(bind=bind) as reader:
+            return generate_kg_kardex_xlsx(reader, actor_id=actor_id, pieza_id=pieza_id,
+                                           table=table, filters=filters, _snapshot=True)
+
+    load_actor(session, actor_id, capability="INVENTARIO_VER")
+    if table not in (None, "saldos", "movimientos", "inventario"):
+        raise ScmServiceError("INVALID_TABLE", "Selecciona una tabla de piezas y WIP.", status_code=400)
+    filters = filters or {}
+    article_filter = _article_selector(pieza_id)
     workbook = Workbook()
     workbook.remove(workbook.active)
-    _write_sheet(workbook, "Saldos", balance_headers, balance_values, "SaldosKardex")
-    _write_sheet(workbook, "Movimientos", movement_headers, movement_values, "MovimientosKardex")
+    if table is None or table == "saldos":
+        _write_balances(workbook, session, actor_id, article_filter, filters)
+    if table is None or table == "movimientos":
+        _write_movements(workbook, session, actor_id, article_filter, filters, "ANTIGUOS" if table is None else "RECIENTES")
+    if table == "inventario":
+        _write_physical_inventory(workbook, session, actor_id, filters)
     output = BytesIO()
     workbook.save(output)
     output.seek(0)

@@ -604,17 +604,27 @@ def inventario_kardex_piezas_exportar():
     from app.services.scm_kg_export_service import XLSX_MIMETYPE, generate_kg_kardex_xlsx
 
     pieza_id = request.args.get("pieza_id")
+    table = request.args.get("tabla")
     workbook = generate_kg_kardex_xlsx(
-        db.session, actor_id=_actor_id(), pieza_id=pieza_id or None,
+        db.session, actor_id=_actor_id(), pieza_id=pieza_id or None, table=table, filters=request.args,
     )
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M")
-    suffix = f"-pieza-{pieza_id}" if pieza_id else ""
+    suffix = f"-{table}" if table else ""
+    if pieza_id:
+        suffix += f"-pieza-{pieza_id}"
     return send_file(
         workbook,
         mimetype=XLSX_MIMETYPE,
         as_attachment=True,
         download_name=f"kardex-piezas-wip{suffix}-{timestamp}.xlsx",
     )
+
+
+@scm_bp.get("/inventario/kardex-piezas/inventario")
+def inventario_kardex_piezas_por_habitacion():
+    from app.services.scm_inventario_inicial_service import list_physical_inventory
+
+    return jsonify(list_physical_inventory(db.session, actor_id=_actor_id()))
 
 
 @scm_bp.get("/inventario/kardex-piezas/inventario-inicial")
