@@ -1,10 +1,33 @@
 from datetime import datetime, timezone
 from io import BytesIO
 from uuid import uuid4
+import xml.etree.ElementTree as ET
+from zipfile import ZipFile
 
 from openpyxl import load_workbook
 
 from app import db
+
+
+OOXML_MAIN_NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+
+
+def _worksheet_has_filter(data, sheet_number):
+    with ZipFile(BytesIO(data)) as archive:
+        root = ET.fromstring(archive.read(f"xl/worksheets/sheet{sheet_number}.xml"))
+    return root.find(f"{OOXML_MAIN_NS}autoFilter") is not None
+
+
+def _table_has_filter(data, table_number):
+    with ZipFile(BytesIO(data)) as archive:
+        root = ET.fromstring(archive.read(f"xl/tables/table{table_number}.xml"))
+    return root.find(f"{OOXML_MAIN_NS}autoFilter") is not None
+
+
+def _workbook_defined_names(data):
+    with ZipFile(BytesIO(data)) as archive:
+        root = ET.fromstring(archive.read("xl/workbook.xml"))
+    return [node.text for node in root.findall(f"{OOXML_MAIN_NS}definedNames/{OOXML_MAIN_NS}definedName")]
 
 
 def _headers(actor_id):
@@ -190,7 +213,13 @@ def test_kardex_resumen_expone_catalogo_estable_y_exporta_todo(app, client, scm_
     assert workbook.sheetnames == ["Saldos", "Movimientos"]
     for sheet in workbook.worksheets:
         assert sheet.freeze_panes == "A2"
-        assert sheet.auto_filter.ref
+        assert sheet.auto_filter.ref is None
+        assert list(sheet.tables)
+    assert not _worksheet_has_filter(exported.data, 1)
+    assert not _worksheet_has_filter(exported.data, 2)
+    assert _table_has_filter(exported.data, 1)
+    assert _table_has_filter(exported.data, 2)
+    assert _workbook_defined_names(exported.data) == []
     saldo_sheet = workbook["Saldos"]
     headers_row = [cell.value for cell in saldo_sheet[1]]
     assert "Pieza ID" in headers_row
@@ -211,3 +240,23 @@ def test_kardex_resumen_expone_catalogo_estable_y_exporta_todo(app, client, scm_
         assert filtered.status_code == 200
         assert filtered_book["Saldos"].max_row == 2
         assert filtered_book["Movimientos"].max_row == 2
+
+
+def test_kardex_export_sin_filas_conserva_dos_hojas_sin_filtros(app, client, scm_config):
+    actor_id, _, _, _ = _catalog_fixture(app)
+    response = client.get(
+        "/api/scm/v1/inventario/kardex-piezas/exportar",
+        headers=_headers(actor_id),
+        query_string={"pieza_id": "PIEZA:999999"},
+    )
+
+    assert response.status_code == 200
+    workbook = load_workbook(BytesIO(response.data), read_only=False)
+    assert workbook.sheetnames == ["Saldos", "Movimientos"]
+    for sheet in workbook.worksheets:
+        assert sheet.max_row == 1
+        assert sheet.auto_filter.ref is None
+        assert not list(sheet.tables)
+    assert not _worksheet_has_filter(response.data, 1)
+    assert not _worksheet_has_filter(response.data, 2)
+    assert _workbook_defined_names(response.data) == []

@@ -47,9 +47,9 @@ def _write_sheet(workbook, title, headers, rows, table_name):
         cell.font = Font(color="FFFFFF", bold=True)
         cell.fill = header_fill
     sheet.freeze_panes = "A2"
-    sheet.auto_filter.ref = f"A1:{get_column_letter(len(headers))}{max(sheet.max_row, 1)}"
     if sheet.max_row > 1:
-        table = Table(displayName=table_name, ref=sheet.auto_filter.ref)
+        table_ref = f"A1:{get_column_letter(len(headers))}{sheet.max_row}"
+        table = Table(displayName=table_name, ref=table_ref)
         table.tableStyleInfo = TableStyleInfo(
             name="TableStyleMedium2", showFirstColumn=False,
             showLastColumn=False, showRowStripes=True, showColumnStripes=False,
