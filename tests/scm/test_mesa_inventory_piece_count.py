@@ -458,6 +458,96 @@ def test_revision_measurement_prefers_current_mesa_return_over_old_equal_net():
     assert gross == "4.200" and source == "MESA_RETORNO" and measurement_id == "202"
 
 
+def test_estacion_2_reweighs_a_confirmed_return_without_changing_the_cut(app, review_actors, monkeypatch):
+    from app.models.estacion_pesaje import EstacionPesaje
+    from app.models.scm_inventory_kg import ScmReservaUnidadKg, ScmRetiroArmadoKg, ScmRetiroArmadoKgItem
+    from app.models.scm_mesa_inventory import ScmMesaInventarioSesion
+    from app.services.scm_mesa_returns import dispatch as returns_dispatch
+
+    monkeypatch.setenv("SCM_MESA_INVENTARIO_HABILITADO", "1")
+    counter_id, approver_id = review_actors
+    with app.app_context():
+        actor = db.session.get(Trabajador, counter_id)
+        actor.codigo = "ESTACION-2"
+        capability = ScmCapacidad.query.filter_by(codigo="RETORNO_RECIBIR").one()
+        if not actor.tiene_capacidad(capability.codigo):
+            actor.roles[0].capacidades.append(capability)
+        station = EstacionPesaje(station_id="MESA-ESTACION-2", codigo="MESA-ESTACION-2", nombre="Mesa",
+                                 ubicacion="Mesa", token_hash="b" * 64)
+        unit = ScmUnidadFisicaKg.query.filter_by(codigo="CENTRAL-TAPA-AZUL").one()
+        balance = db.session.get(ScmSaldoInventarioKg, unit.saldo_id)
+        location = db.session.get(ScmUbicacionInventario, unit.ubicacion_id)
+        warehouse_id = location.almacen_id
+        db.session.add(ScmAlmacenTrabajador(almacen_id=warehouse_id, trabajador_id=counter_id,
+                                            clases_articulo_json=["PIEZA_COLOR"], asignado_por_id=counter_id))
+        balance.cantidad_fisica_kg = Decimal("0.000")
+        unit.estado_logistico = "RETIRADA_ARMADO"
+        unit.kg_entregado, unit.kg_verificados = Decimal("3.000"), None
+        unit.almacen_responsable_id = warehouse_id
+        unit.recepcion_vigente_id = unit.saldo_id = unit.ubicacion_id = None
+        withdrawal_id = uuid.uuid4()
+        db.session.add_all([station, ScmOperacion(operation_id=withdrawal_id, endpoint="withdrawal",
+                                                   actor_id=counter_id, request_sha256="c" * 64)])
+        db.session.flush()
+        withdrawal = ScmRetiroArmadoKg(codigo="RET-LATE-MESA", actor_id=counter_id,
+                                      almacen_responsable_id=warehouse_id, operation_id=withdrawal_id)
+        reservation = ScmReservaUnidadKg(unidad_id=unit.id, cantidad_snapshot_kg=Decimal("3.000"),
+                                        estado="RETIRADA", actor_id=counter_id, operation_id=withdrawal_id)
+        db.session.add_all([withdrawal, reservation])
+        db.session.flush()
+        db.session.add(ScmRetiroArmadoKgItem(retiro_id=withdrawal.id, unidad_id=unit.id,
+                                            reserva_id=reservation.id, neto_entregado_kg=Decimal("3.000")))
+        db.session.commit()
+
+        opened = call(counter_id, "POST", "/sesiones", {
+            "nombre": "Tapa", "piezas": ["Tapa"], "zona": ZONE, "clave": str(uuid.uuid4()),
+        })[0]
+        count_id = opened["id"]
+        count = db.session.get(ScmMesaInventarioSesion, uuid.UUID(count_id))
+        assert count.esperadas_json == ["CENTRAL-TAPA-VERDE"]
+
+        received, status = returns_dispatch(db.session, counter_id, station.station_id, "/receive", {
+            "code": unit.codigo, "net_kg": "2.900",
+            "captura": {"token": "late-return", "codigo": unit.codigo, "kg": "2.900", "base": "NT",
+                        "captured_at": datetime.now(timezone.utc).isoformat()},
+        }, uuid.uuid4())
+        assert status == 201 and received["neto"] == "2.900"
+        current = db.session.get(ScmExistenciaMangaKg, unit.recepcion_vigente_id)
+        candidate_body = {"codigo": unit.codigo, "sesion_id": count_id, "zona": ZONE}
+        with pytest.raises(ScmServiceError, match="corte"):
+            dispatch(db.session, counter_id, "POST", "/repesaje-candidato", candidate_body, station_id="ESTACION-1")
+        candidate = call(counter_id, "POST", "/repesaje-candidato", candidate_body)
+        assert candidate["fuera_de_corte"] and candidate["neto"] == "2.900"
+
+        weight_key = uuid.uuid4()
+        repesaje_body = {**candidate_body, "bruto": "2.800", "tara": "0.000", "clave": str(weight_key),
+                         "captura": {"codigo": unit.codigo, "base": "NT", "kg": "2.800", "token": str(weight_key)}}
+        registered = call(counter_id, "POST", "/repesajes", repesaje_body, weight_key)
+        assert registered[0]["diferencia"] == "-0.100" and registered[1] == 201
+        assert call(counter_id, "POST", "/repesajes", repesaje_body, weight_key) == registered
+        assert current.cantidad_fisica_kg == Decimal("2.900")
+
+        call(counter_id, "POST", f"/sesiones/{count_id}/lecturas", {"codigo": "CENTRAL-TAPA-VERDE", "zona": ZONE})
+        closed = call(counter_id, "POST", f"/sesiones/{count_id}/cerrar", {
+            "solicitar_revision": True, "cobertura": True, "marcar_no_habidas": False,
+        })[0]
+        assert closed["solicitud_revision"]["encontradas_corte"] == 1 and closed["no_habidas"] == []
+        detail = vista_revision_sesion(db.session, approver_id, count_id)
+        row = next(item for item in detail["mangas"] if item["codigo"] == unit.codigo)
+        assert row["fuera_de_corte"] and row["aprobable"] and row["estado"] == "REPESADA"
+        assert row["neto_anterior_kg"] == "2.900" and row["diferencia_repesaje_kg"] == "-0.100"
+
+        approval = {"version_revision": detail["version_revision"], "codigos": [unit.codigo]}
+        approval_id = uuid.uuid4()
+        result = call(approver_id, "POST", f"/revision/sesiones/{count_id}/aprobar", approval, approval_id)
+        assert call(approver_id, "POST", f"/revision/sesiones/{count_id}/aprobar", approval, approval_id) == result
+        assert current.cantidad_fisica_kg == Decimal("2.800")
+        final = vista_revision_sesion(db.session, approver_id, count_id)
+        assert final["sesion"]["encontradas"] == 1 and len(final["movimientos"]) == 1
+        assert final["movimientos"][0]["delta_kg"] == "-0.100"
+        assert count.esperadas_json == ["CENTRAL-TAPA-VERDE"]
+
+
 def test_revision_measurement_uses_matching_production_control_when_no_final_pesaje():
     control = SimpleNamespace(public_id=uuid.uuid4(), peso_bruto_kg="4.600", peso_neto_kg="4.000")
     gross, source, _measurement_id = _revision_measurement_values(

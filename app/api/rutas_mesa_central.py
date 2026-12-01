@@ -140,7 +140,10 @@ def mesa_operation(operation):
         if not isinstance(body, dict):
             return jsonify(error="Solicitud de estación inválida."), 422
         try:
-            return jsonify(inventory.candidato_repesaje(db.session, g.mesa_actor_id, body))
+            return jsonify(inventory.candidato_repesaje(
+                db.session, g.mesa_actor_id, body,
+                station_id=g.mesa_station_identity,
+            ))
         except ScmServiceError:
             raise
     if (
