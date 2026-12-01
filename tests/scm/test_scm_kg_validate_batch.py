@@ -72,6 +72,40 @@ def test_validation_batch_keeps_order_matches_get_and_does_not_mutate(app):
         assert ScmRetiroArmadoKg.query.count() == before["withdrawals"]
 
 
+def test_outgoing_identity_uses_article_variant_color_for_mesa_existence(app):
+    """Mesa inventory has no manga, but its article variant still owns color."""
+    with app.app_context():
+        actor, units = _batch_ready(app)
+        unit = units[0]
+        existence = db.session.get(ScmExistenciaMangaKg, unit.recepcion_vigente_id)
+        variant = unit.articulo.pieza_color.pieza_color
+        catalog_color = variant.color_produccion_rel
+        assert catalog_color is not None
+
+        # INV-MESA receipts intentionally have no production manga association.
+        existence.manga_id = None
+        unit.codigo = f"INV-MESA-{unit.id}"
+        db.session.commit()
+
+        expected = {
+            "id": catalog_color.id,
+            "nombre": catalog_color.nombre,
+            "hex": catalog_color.hex_referencia,
+            "base": None,
+            "familia": None,
+        }
+        single = resolve_kg_outgoing(
+            db.session, actor_id=actor.id, code=unit.codigo
+        )["unit"]
+        batch = validate_kg_outgoing_batch(
+            db.session, actor_id=actor.id, codes=[unit.codigo]
+        )["items"][0]["unit"]
+
+        assert single["identidad"]["color"] == expected
+        assert batch["identidad"]["color"] == expected
+        assert batch == single
+
+
 def test_validation_batch_preserves_plain_qr_and_case_aliases(app):
     import json
 

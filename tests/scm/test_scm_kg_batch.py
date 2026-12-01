@@ -204,6 +204,8 @@ def test_outgoing_resolver_returns_scoped_canonical_identity_dto(app):
         assert identity["ot"] == manga.ot.codigo_ot
         assert identity["m"] == manga.codigo
         assert identity["pieza"]["codigo"] == manga.pieza_color_sku_snapshot
+        assert identity["color"]["nombre"] == work.trabajo_color.corrida.color_produccion.nombre
+        assert identity["color"]["hex"] == work.trabajo_color.corrida.color_produccion.hex_referencia
         assert set(identity) == {"of", "ot", "m", "pieza", "color"}
         assert "ubicacion" not in dto
         assert "tara_contexto" not in dto

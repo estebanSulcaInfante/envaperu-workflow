@@ -11,7 +11,8 @@ from flask import current_app
 from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.orm import selectinload
 
-from app.models.scm_articulos import ScmArticulo
+from app.models.producto import ColorProduccion, PiezaColor
+from app.models.scm_articulos import ScmArticulo, ScmArticuloPiezaColor
 from app.models.scm_auditoria import ScmEvento
 from app.models.scm_ot import ScmEtiquetaManga, ScmManga
 from app.models.scm_inventory_kg import (
@@ -28,7 +29,7 @@ from app.services.scm_service_support import (
     ScmServiceError, actor_snapshot, expected_version, load_actor,
     acquire_kg_productive_write_lock, reject_unknown_fields, required_text,
 )
-from app.services.scm_weighing_service import _weighing_color_identity
+from app.services.scm_weighing_service import _mesa_catalog_identity, _weighing_color_identity
 
 
 def assert_custody_enabled():
@@ -616,6 +617,12 @@ def _outgoing_identity_dto(session, unit):
     color = _weighing_color_identity(manga, work) if manga is not None else None
     if color is None and getattr(manga, "color_snapshot", None):
         color = {"id": None, "nombre": manga.color_snapshot, "hex": None, "base": None, "familia": None}
+    if color is None:
+        # Mesa inventory has no production manga, so project the color owned
+        # by the article's catalog variant.  This is a fallback only: a
+        # historical weighing/manga/work color or snapshot remains authoritative.
+        _, _, catalog_identity = _mesa_catalog_identity(article)
+        color = catalog_identity
     return {
         "of": getattr(operation, "codigo", None),
         "ot": getattr(order, "codigo_ot", None),
@@ -774,7 +781,19 @@ def _prefetch_kg_outgoing_codes(session, codes):
             continue
         public_ids.add(parsed_public_id)
     units = session.scalars(
-        select(ScmUnidadFisicaKg).where(
+        select(ScmUnidadFisicaKg).options(
+            selectinload(ScmUnidadFisicaKg.articulo)
+            .selectinload(ScmArticulo.pieza_color)
+            .selectinload(ScmArticuloPiezaColor.pieza_color)
+            .selectinload(PiezaColor.color_produccion_rel)
+            .selectinload(ColorProduccion.color_base_rel)
+        ).options(
+            selectinload(ScmUnidadFisicaKg.articulo)
+            .selectinload(ScmArticulo.pieza_color)
+            .selectinload(ScmArticuloPiezaColor.pieza_color)
+            .selectinload(PiezaColor.color_produccion_rel)
+            .selectinload(ColorProduccion.familia_color_rel)
+        ).where(
             or_(ScmUnidadFisicaKg.id.in_(unit_ids), ScmUnidadFisicaKg.public_id.in_(public_ids))
             if unit_ids and public_ids else (
                 ScmUnidadFisicaKg.id.in_(unit_ids) if unit_ids else ScmUnidadFisicaKg.public_id.in_(public_ids)
