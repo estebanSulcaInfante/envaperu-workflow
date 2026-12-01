@@ -593,8 +593,11 @@ def resolve_kg_return(session, *, actor_id, code, operation_id=None):
 
 def _outgoing_identity_dto(session, unit):
     existence = session.get(ScmExistenciaMangaKg, unit.recepcion_vigente_id) if unit.recepcion_vigente_id else None
+    mesa_receipt = getattr(existence, "resuelta_por", None) == "MESA_INVENTARIO"
+    original = None
     if existence is None or existence.manga_id is None:
         original = session.get(ScmExistenciaMangaKg, unit.existencia_manga_kg_id) if unit.existencia_manga_kg_id else None
+        mesa_receipt = mesa_receipt or getattr(original, "resuelta_por", None) == "MESA_INVENTARIO"
         if original is not None and original.manga_id is not None and original.estado_logistico != "REVERSADA":
             existence = original
     if existence is None or existence.manga_id is None:
@@ -617,10 +620,13 @@ def _outgoing_identity_dto(session, unit):
     color = _weighing_color_identity(manga, work) if manga is not None else None
     if color is None and getattr(manga, "color_snapshot", None):
         color = {"id": None, "nombre": manga.color_snapshot, "hex": None, "base": None, "familia": None}
-    if color is None:
-        # Mesa inventory has no production manga, so project the color owned
-        # by the article's catalog variant.  This is a fallback only: a
-        # historical weighing/manga/work color or snapshot remains authoritative.
+    # Mesa inventory receipts have no production manga.  Keep this fallback
+    # scoped to durable Mesa evidence; a production manga with no historical
+    # color must remain unclassified rather than inheriting the article color.
+    mesa_receipt = mesa_receipt or (
+        manga is None and str(getattr(unit, "codigo", "")).startswith("INV-MESA-")
+    )
+    if color is None and manga is None and mesa_receipt:
         _, _, catalog_identity = _mesa_catalog_identity(article)
         color = catalog_identity
     return {

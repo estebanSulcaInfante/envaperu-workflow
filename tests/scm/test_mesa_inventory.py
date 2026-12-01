@@ -6,7 +6,8 @@ from decimal import Decimal
 import pytest
 
 from app.extensions import db
-from app.models.scm_articulos import ScmArticulo
+from app.models.producto import ColorBase, ColorProduccion, FamiliaColor, PiezaColor
+from app.models.scm_articulos import ScmArticulo, ScmArticuloPiezaColor
 from app.models.scm_inventory_kg import (
     ScmEtiquetaUnidadKg,
     ScmExistenciaMangaKg,
@@ -22,7 +23,7 @@ from app.models.scm_mesa_inventory import (
 )
 from app.models.trabajador import RolOperativo, Trabajador
 from app.services.scm_mesa_inventory import dispatch, label, vista_state, vista_state_conteo, vista_state_revision
-from app.services.scm_kg_custody_service import resolve_kg_outgoing
+from app.services.scm_kg_custody_service import resolve_kg_outgoing, validate_kg_outgoing_batch
 from app.services.scm_service_support import ScmServiceError
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -214,6 +215,76 @@ def test_manual_weight_is_rejected_and_confirmation_projects_canonical_ledger(ap
         assert db.session.query(ScmMesaInventarioManga).count() == 1
         # The capture token is used for validation only and is not persisted.
         assert "token" not in db.session.query(ScmMesaInventarioPesaje).one().__dict__
+
+
+def test_direct_outgoing_projects_mesa_catalog_color_in_batch_and_get(app, mesa_actor):
+    actor_id, article_id = mesa_actor
+    with app.app_context():
+        suffix = uuid.uuid4().hex[:8].upper()
+        base = ColorBase(nombre=f"MESA BASE {suffix}")
+        family = FamiliaColor(nombre=f"MESA FAMILY {suffix}")
+        color = ColorProduccion(
+            color_base_rel=base,
+            familia_color_rel=family,
+            hex_referencia="#12AB34",
+        )
+        variant = PiezaColor(
+            sku=f"PC-MESA-COLOR-{suffix}",
+            piezas="Pieza Mesa color",
+            color_produccion_rel=color,
+        )
+        db.session.add_all([base, family, color, variant])
+        db.session.flush()
+        # PiezaColor's catalog hook creates its article/link automatically;
+        # attach that durable link to the Mesa test article.
+        article_link = db.session.query(ScmArticuloPiezaColor).filter_by(
+            pieza_color_sku=variant.sku,
+        ).one()
+        article_link.articulo_id = article_id
+        db.session.commit()
+
+        old, status = _call(actor_id, "POST", "/antiguas", {
+            "codigo": "", "articulo": article_id,
+            "zona": "Z-ALMACEN-PIEZAS", "clave": f"outgoing-color-{suffix}",
+        })
+        assert status == 201
+        code = old["codigo"]
+        qr_value = label(db.session, actor_id, code)["qr_value"]
+        weighed, status = _call(actor_id, "POST", "/pesajes", {
+            "codigo": qr_value, "bruto": "5.000", "tara": "1.000",
+            "captura": _capture(qr_value, 5), "clave": f"outgoing-weight-{suffix}",
+        })
+        assert status == 201 and weighed["neto"] == "4.000"
+        confirmed, status = _call(actor_id, "POST", "/confirmaciones", {
+            "codigo": code, "motivo": "Color de catálogo", "clave": f"outgoing-confirm-{suffix}",
+        })
+        assert status == 201
+
+        existence = db.session.query(ScmExistenciaMangaKg).one()
+        unit = db.session.query(ScmUnidadFisicaKg).one()
+        assert existence.resuelta_por == "MESA_INVENTARIO"
+        assert existence.manga_id is None
+        assert unit.codigo.startswith("INV-MESA-")
+
+        # Exercise the cold batch path first; the GET must use the same DTO.
+        db.session.expire_all()
+        batch = validate_kg_outgoing_batch(
+            db.session, actor_id=actor_id, codes=[unit.codigo]
+        )
+        single = resolve_kg_outgoing(
+            db.session, actor_id=actor_id, code=unit.codigo
+        )
+        expected_color = {
+            "id": color.id,
+            "nombre": color.nombre,
+            "hex": color.hex_referencia,
+            "base": None,
+            "familia": None,
+        }
+        assert batch["items"][0]["ok"] is True
+        assert batch["items"][0]["unit"]["identidad"]["color"] == expected_color
+        assert single["unit"]["identidad"]["color"] == expected_color
+        assert batch["items"][0]["unit"] == single["unit"]
 
 
 def test_backfill_mesa_labels_is_idempotent_and_skips_invalidated(app, mesa_actor):

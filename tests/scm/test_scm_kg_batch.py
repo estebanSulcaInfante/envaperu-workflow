@@ -211,6 +211,29 @@ def test_outgoing_resolver_returns_scoped_canonical_identity_dto(app):
         assert "tara_contexto" not in dto
 
 
+def test_outgoing_production_without_color_does_not_inherit_article_variant(app):
+    with app.app_context():
+        actor, units = _batch_ready(app)
+        unit = units[0]
+        existence = db.session.get(ScmExistenciaMangaKg, unit.recepcion_vigente_id)
+        manga = existence.manga
+        work = manga.trabajo
+        # Keep the article's catalog variant intact but remove every
+        # production-history color source for this negative scenario.
+        manga.color_snapshot = None
+        work.trabajo_color.color_id_snapshot = None
+        work.trabajo_color.color_nombre_snapshot = None
+        work.trabajo_color.corrida.color_produccion_id = None
+        db.session.commit()
+
+        resolved = resolve_kg_outgoing(
+            db.session, actor_id=actor.id, code=unit.codigo
+        )
+
+        assert unit.articulo.pieza_color.pieza_color.color_produccion_rel is not None
+        assert resolved["unit"]["identidad"]["color"] is None
+
+
 def _prepesaje_qr(label):
     return json.dumps({"v": 1, "label_id": str(label.public_id)})
 
