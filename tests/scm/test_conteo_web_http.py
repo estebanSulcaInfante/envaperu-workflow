@@ -34,13 +34,67 @@ def test_web_uses_operation_key_and_keeps_adjustment_explicit(http_app):
     path = "app.api.rutas_inventario_c66"
     with patch(path + ".load_actor") as authorize, patch(path + ".warehouse_scope", return_value={"configured": False}), patch(path + ".inventory.dispatch", return_value=({"id":"test"}, 201)) as command:
         key = uuid4()
-        body = {"nombre": "Conteo mañana", "zona": "Z1", "piezas": ["Tapa"]}
+        body = {"nombre": "Conteo mañana", "zona": "Z1", "articulo_ids": ["12"]}
         assert c.post("/conteo/sesiones", json=body).status_code == 422
         assert c.post("/conteo/sesiones", json=body, headers={"Idempotency-Key":str(key)}).status_code == 201
         assert command.call_args.args[1:] == (73, "POST", "/sesiones", {**body, "clave":str(key)}, key)
         assert authorize.call_args.kwargs == {"capability":"INVENTARIO_CONTEO_C66"}
         for op in ("pesajes", "confirmaciones", "receive"):
             assert c.post("/conteo/"+op, json={}).status_code == 404
+
+
+def test_web_rejects_new_legacy_name_scope_with_clear_upgrade_message(http_app):
+    @http_app.before_request
+    def fixture_verified_session():
+        g.scm_actor_id = 73
+
+    c = http_app.test_client()
+    path = "app.api.rutas_inventario_c66"
+    with patch(path + ".load_actor"), patch(path + ".warehouse_scope", return_value={"configured": False}), \
+            patch(path + ".inventory.legacy_session_replay_available", return_value=False):
+        response = c.post(
+            "/conteo/sesiones",
+            json={"nombre": "Conteo antiguo", "zona": "Z1", "piezas": ["Tapa"]},
+            headers={"Idempotency-Key": str(uuid4())},
+        )
+    assert response.status_code == 422
+    assert response.get_json()["error"]["code"] == "ARTICLE_SCOPE_REQUIRED"
+    assert response.get_json()["error"]["message"] == "Actualiza el C66 y selecciona la pieza y el color."
+
+
+def test_web_replays_materialised_legacy_name_scope(http_app):
+    @http_app.before_request
+    def fixture_verified_session():
+        g.scm_actor_id = 73
+
+    c = http_app.test_client()
+    path = "app.api.rutas_inventario_c66"
+    with patch(path + ".load_actor"), patch(path + ".warehouse_scope", return_value={"configured": False}), \
+            patch(path + ".inventory.legacy_session_replay_available", return_value=True), \
+            patch(path + ".inventory.dispatch", return_value=({"id": "historical"}, 201)) as command:
+        key = uuid4()
+        body = {"nombre": "Conteo antiguo", "zona": "Z1", "piezas": ["Tapa"]}
+        response = c.post("/conteo/sesiones", json=body, headers={"Idempotency-Key": str(key)})
+    assert response.status_code == 201
+    assert command.call_args.args[1:] == (73, "POST", "/sesiones", {**body, "clave": str(key)}, key)
+
+
+def test_web_accepts_explicit_article_scope_and_rejects_mixed_scope(http_app):
+    @http_app.before_request
+    def fixture_verified_session():
+        g.scm_actor_id = 73
+
+    c = http_app.test_client()
+    path = "app.api.rutas_inventario_c66"
+    with patch(path + ".load_actor"), patch(path + ".warehouse_scope", return_value={"configured": False}), \
+            patch(path + ".inventory.dispatch", return_value=({"id": "test"}, 201)) as command:
+        key = uuid4()
+        body = {"nombre": "Solo azul", "zona": "Z1", "articulo_ids": ["12"]}
+        assert c.post("/conteo/sesiones", json=body, headers={"Idempotency-Key": str(key)}).status_code == 201
+        assert command.call_args.args[1:] == (73, "POST", "/sesiones", {**body, "clave": str(key)}, key)
+        assert c.post("/conteo/sesiones", json={
+            "nombre": "Mixto", "zona": "Z1", "piezas": ["Tapa"], "articulo_ids": ["12"],
+        }, headers={"Idempotency-Key": str(uuid4())}).status_code == 422
 
 
 def test_web_exposes_review_queue_and_commands_with_separate_capability(http_app):

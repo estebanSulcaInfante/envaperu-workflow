@@ -19,7 +19,7 @@ from app.models.scm_mesa_inventory import ScmMesaInventarioManga, ScmMesaInventa
 from app.models.scm_mesa_returns import ScmMesaRetornoUnion
 from app.models.scm_ot import ScmEtiquetaManga, ScmManga, ScmTrabajoImpresionManga
 from app.models.trabajador import RolOperativo, ScmCapacidad, Trabajador
-from app.services.scm_mesa_inventory import _revision_measurement_values, _select_revision_control, dispatch, repesaje_etiqueta, vista_state, vista_state_conteo, vista_revision_sesion
+from app.services.scm_mesa_inventory import _manga_by_code, _pending_manga_details, _require_review_scope, _revision_measurement_values, _select_revision_control, dispatch, repesaje_etiqueta, vista_state, vista_state_conteo, vista_revision_sesion
 from app.services.scm_service_support import ScmServiceError
 
 
@@ -232,6 +232,66 @@ def test_named_count_projects_pending_manga_detail_with_piece_color_and_weight(a
         assert blue["neto_kg"] == "3.000"
 
 
+def test_named_count_explicit_article_scope_does_not_widen_to_same_piece(app, count_actor):
+    with app.app_context():
+        blue_id = ScmArticulo.query.filter_by(codigo="PC-TAPA-AZUL").one().id
+        opened, status = call(count_actor, "POST", "/sesiones", {
+            "nombre": "Solo tapa azul", "articulo_ids": [str(blue_id)],
+            "zona": ZONE, "clave": "named-article-scope",
+        })
+        assert status == 201
+        assert opened["esperadas"] == ["CENTRAL-TAPA-AZUL"]
+        assert opened["variantes"][0]["articulo_id"] == str(blue_id)
+        with pytest.raises(ScmServiceError) as error:
+            call(count_actor, "POST", f"/sesiones/{opened['id']}/lecturas", {
+                "codigo": "CENTRAL-TAPA-VERDE", "zona": ZONE,
+            })
+        assert error.value.code == "PIECE_OUT_OF_SCOPE"
+        assert str(error.value) == "Esta combinación de pieza y color no está incluida en el conteo."
+        found, status = call(count_actor, "POST", f"/sesiones/{opened['id']}/lecturas", {
+            "codigo": "CENTRAL-TAPA-AZUL", "zona": ZONE,
+        })
+        assert status == 201 and found["codigo"] == "CENTRAL-TAPA-AZUL"
+
+
+def test_explicit_variant_reweigh_rejects_same_piece_other_color(app, count_actor):
+    with app.app_context():
+        _enable_piece_scope(count_actor)
+        blue_id = ScmArticulo.query.filter_by(codigo="PC-TAPA-AZUL").one().id
+        opened, status = call(count_actor, "POST", "/sesiones", {
+            "nombre": "Repesaje solo azul", "articulo_ids": [str(blue_id)],
+            "zona": ZONE, "clave": "reweigh-blue-only",
+        })
+        assert status == 201
+        with pytest.raises(ScmServiceError) as error:
+            call(count_actor, "POST", "/repesaje-candidato", {
+                "codigo": "CENTRAL-TAPA-VERDE", "sesion_id": opened["id"], "zona": ZONE,
+            })
+        assert error.value.code == "PIECE_OUT_OF_SCOPE"
+        assert str(error.value) == "Esta combinación de pieza y color no está incluida en el conteo."
+        candidate = call(count_actor, "POST", "/repesaje-candidato", {
+            "codigo": "CENTRAL-TAPA-AZUL", "sesion_id": opened["id"], "zona": ZONE,
+        })
+        assert candidate["codigo"] == "CENTRAL-TAPA-AZUL"
+
+
+def test_named_count_rejects_mixed_or_invalid_explicit_scope(app, count_actor):
+    with app.app_context():
+        blue_id = ScmArticulo.query.filter_by(codigo="PC-TAPA-AZUL").one().id
+        with pytest.raises(ScmServiceError) as error:
+            call(count_actor, "POST", "/sesiones", {
+                "nombre": "Mezcla inválida", "piezas": ["Tapa"],
+                "articulo_ids": [blue_id], "zona": ZONE, "clave": "named-mixed-scope",
+            })
+        assert error.value.code == "MIXED_SCOPE"
+        with pytest.raises(ScmServiceError) as error:
+            call(count_actor, "POST", "/sesiones", {
+                "nombre": "ID inválido", "articulo_ids": ["999999"],
+                "zona": ZONE, "clave": "named-invalid-scope",
+            })
+        assert error.value.code == "ARTICLE_NOT_FOUND"
+
+
 def test_named_count_delete_is_retriable_and_allows_reading_again(app, count_actor):
     with app.app_context():
         opened, _ = call(count_actor, "POST", "/sesiones", {"nombre": "Tapas", "piezas": ["Tapa"], "zona": ZONE, "clave": "named-delete"})
@@ -363,6 +423,55 @@ def _coverage_closes(actor_id, pieces, zones, *, prefix):
     for index, zone in enumerate(zones):
         opened, _ = call(actor_id, "POST", "/sesiones", {"nombre": f"Cobertura {index}", "piezas": pieces, "zona": zone, "clave": f"{prefix}-{index}"})
         call(actor_id, "POST", f"/sesiones/{opened['id']}/cerrar", {"marcar_no_habidas": True, "no_habidas": opened["esperadas"], "cobertura": True})
+
+
+def test_explicit_variant_coverage_does_not_certify_same_piece_other_color(app, count_actor):
+    with app.app_context():
+        blue_id = ScmArticulo.query.filter_by(codigo="PC-TAPA-AZUL").one().id
+        for index, zone in enumerate([ZONE, OTHER_ZONE, "Z-ALMACEN-LLANTAS-3P", "Z-ALMACEN-ARMADO-4P"]):
+            opened, _ = call(count_actor, "POST", "/sesiones", {
+                "nombre": f"Azul {index}", "articulo_ids": [str(blue_id)],
+                "zona": zone, "clave": f"explicit-blue-cover-{index}",
+            })
+            call(count_actor, "POST", f"/sesiones/{opened['id']}/cerrar", {
+                "marcar_no_habidas": True, "no_habidas": opened["esperadas"], "cobertura": True,
+            })
+        green = _manga_by_code(db.session, "CENTRAL-TAPA-VERDE")
+        with pytest.raises(ScmServiceError) as error:
+            _require_review_scope(db.session, green)
+        assert error.value.code == "WALK_INCOMPLETE"
+
+
+def test_pending_detail_prefers_current_canonical_weight_over_old_shadow(app, count_actor):
+    with app.app_context():
+        shadow = _manga_by_code(db.session, "CENTRAL-TAPA-AZUL")
+        shadow.neto_kg = Decimal("9.000")
+        db.session.flush()
+        details = _pending_manga_details(db.session, ["CENTRAL-TAPA-AZUL"])
+        assert details == [{
+            "codigo": "CENTRAL-TAPA-AZUL", "pieza": "Tapa",
+            "color": None, "color_hex": None, "neto_kg": "3.000",
+        }]
+
+
+def test_pending_detail_loads_piece_and_colour_relations_in_batch(app, count_actor):
+    with app.app_context():
+        statements = []
+
+        def observe(_conn, _cursor, statement, _parameters, _context, _executemany):
+            statements.append(statement)
+
+        event.listen(db.engine, "before_cursor_execute", observe)
+        try:
+            details = _pending_manga_details(db.session, [
+                "CENTRAL-TAPA-VERDE", "CENTRAL-TAPA-AZUL", "CENTRAL-ASA-BLANCA",
+            ])
+        finally:
+            event.remove(db.engine, "before_cursor_execute", observe)
+        assert len(details) == 3
+        # Units, current receipts, Mesa fallback and the two catalog relation
+        # loads stay bounded as the number of pending identities grows.
+        assert len(statements) <= 10
 
 
 def test_revision_approval_post_mixed_scope_denial_and_idempotent_replay(app, review_actors):

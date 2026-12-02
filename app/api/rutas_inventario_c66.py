@@ -92,9 +92,32 @@ def command(path, fields):
 @conteo_c66_bp.post("/sesiones")
 def start():
     body = request.get_json(silent=True)
-    if not isinstance(body, dict) or not isinstance(body.get("piezas"), list) or not body["piezas"] or not isinstance(body.get("nombre"), str) or not body["nombre"].strip():
-        raise ScmServiceError("MISSING_SCOPE", "Indica el nombre y las piezas del conteo.")
-    return command("/sesiones", {"nombre", "piezas", "zona", "clave"})
+    if not isinstance(body, dict) or not isinstance(body.get("nombre"), str) or not body["nombre"].strip():
+        raise ScmServiceError("MISSING_SCOPE", "Indica el nombre y el alcance del conteo.")
+    has_names = "piezas" in body
+    has_articles = "articulo_ids" in body
+    if has_names == has_articles:
+        raise ScmServiceError("MISSING_SCOPE", "Indica piezas o articulo_ids, no ambos.")
+    if has_names and (not isinstance(body.get("piezas"), list) or not body["piezas"]):
+        raise ScmServiceError("MISSING_SCOPE", "Indica las piezas del conteo.")
+    if has_articles and (not isinstance(body.get("articulo_ids"), list) or not body["articulo_ids"]):
+        raise ScmServiceError("MISSING_SCOPE", "Indica las variantes del conteo.")
+    if has_names and not has_articles:
+        # A stale PDA may still know the historical name-scoped payload. Do
+        # not let it create a new broad count; only a materialised operation
+        # can be replayed, and dispatch will verify its exact fingerprint.
+        try:
+            key = UUID(request.headers.get("Idempotency-Key", ""))
+        except ValueError:
+            # Keep the canonical INVALID_KEY response from command().
+            return command("/sesiones", {"nombre", "piezas", "articulo_ids", "zona", "clave"})
+        if not inventory.legacy_session_replay_available(db.session, key, g.scm_actor_id):
+            raise ScmServiceError(
+                "ARTICLE_SCOPE_REQUIRED",
+                "Actualiza el C66 y selecciona la pieza y el color.",
+                status_code=422,
+            )
+    return command("/sesiones", {"nombre", "piezas", "articulo_ids", "zona", "clave"})
 
 
 @conteo_c66_bp.post("/sesiones/<uuid:session_id>/lecturas")

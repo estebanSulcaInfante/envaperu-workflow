@@ -194,6 +194,43 @@ def _named_articles(session, pieces):
     return selected
 
 
+def _explicit_articles(session, raw_ids):
+    """Resolve an explicit piece-colour scope without widening by base name."""
+    if not isinstance(raw_ids, list) or not raw_ids:
+        raise ScmServiceError("ARTICLE_IDS_REQUIRED", "articulo_ids debe ser una lista no vacía.", status_code=422)
+    ids = []
+    for value in raw_ids:
+        if isinstance(value, bool):
+            raise ScmServiceError("ARTICLE_IDS_INVALID", "articulo_ids solo admite IDs de artículos.", status_code=422)
+        try:
+            parsed = int(value)
+        except (TypeError, ValueError) as error:
+            raise ScmServiceError("ARTICLE_IDS_INVALID", "articulo_ids solo admite IDs de artículos.", status_code=422) from error
+        if parsed <= 0 or str(value).strip() != str(parsed):
+            raise ScmServiceError("ARTICLE_IDS_INVALID", "articulo_ids solo admite IDs de artículos.", status_code=422)
+        if parsed in ids:
+            raise ScmServiceError("ARTICLE_IDS_DUPLICATE", "articulo_ids no debe repetir variantes.", status_code=422)
+        ids.append(parsed)
+    article_options = selectinload(ScmArticulo.pieza_color).selectinload(
+        ScmArticuloPiezaColor.pieza_color
+    ).options(
+        selectinload(PiezaColor.pieza_rel),
+        selectinload(PiezaColor.color_produccion_rel),
+    )
+    articles = session.scalars(select(ScmArticulo).options(article_options).where(
+        ScmArticulo.id.in_(ids), ScmArticulo.activo.is_(True),
+        ScmArticulo.clase == "PIEZA_COLOR", ScmArticulo.unidad_inventario == "KG",
+    )).all()
+    by_id = {article.id: article for article in articles}
+    missing = [article_id for article_id in ids if article_id not in by_id]
+    if missing:
+        raise ScmServiceError(
+            "ARTICLE_NOT_FOUND", "Una variante PIEZA_COLOR no existe o no está activa.",
+            status_code=422, details={"articulo_ids": missing},
+        )
+    return [by_id[article_id] for article_id in ids]
+
+
 def _snapshot_named_codes(session, article_ids, cutoff):
     """Freeze only active, positive KG identities at session creation."""
     if not article_ids:
@@ -272,6 +309,32 @@ def _session_pieces(session_obj):
     if isinstance(value, dict):
         return list(value.get("names", []))
     return list(value or [])
+
+
+def _session_article_ids(session_obj):
+    value = session_obj.piezas_json
+    # Legacy name-scoped sessions also stored the expanded article IDs, but
+    # those IDs represented every colour of the selected piece.  Only the
+    # frozen ``variantes`` marker identifies the new strict piece-colour
+    # contract; this keeps historical sessions broad and replay-compatible.
+    if (
+        not isinstance(value, dict)
+        or "article_ids" not in value
+        or not isinstance(value.get("variantes"), list)
+    ):
+        return None
+    ids = {int(item) for item in (value.get("article_ids") or [])}
+    return ids or None
+
+
+def _session_variants(session, session_obj):
+    """Return the frozen piece-colour scope for a named session."""
+    value = session_obj.piezas_json
+    if isinstance(value, dict) and isinstance(value.get("variantes"), list):
+        return list(value["variantes"])
+    # Historical sessions did not freeze labels. Keep their legacy name
+    # scope without rehydrating the whole catalogue on every list response.
+    return []
 
 
 def _is_named_session(session_obj):
@@ -445,6 +508,11 @@ def _review_sessions_for_manga(session, manga, *, exclude_id=None):
     relevant = []
     for item in rows:
         if item.id == exclude_id:
+            continue
+        article_ids = _session_article_ids(item)
+        if article_ids is not None:
+            if manga.articulo_id in article_ids:
+                relevant.append(item)
             continue
         pieces = _session_pieces(item)
         if names.intersection(pieces):
@@ -1189,14 +1257,26 @@ def _pending_manga_details(session, codes):
         selectinload(ScmUnidadFisicaKg.articulo).options(article_load),
     ).where(ScmUnidadFisicaKg.codigo.in_(codes))).all()
     units_by_code = {row.codigo: row for row in units}
+    units_by_id = {row.id: row for row in units}
     unit_ids = [row.id for row in units]
     existence_by_unit = {}
     if unit_ids:
-        existence_rows = session.execute(select(
-            ScmExistenciaMangaKg.unidad_fisica_kg_id,
-            ScmExistenciaMangaKg.cantidad_fisica_kg,
-        ).where(ScmExistenciaMangaKg.unidad_fisica_kg_id.in_(unit_ids))).all()
-        existence_by_unit = {row.unidad_fisica_kg_id: row for row in existence_rows}
+        existence_rows = session.scalars(select(ScmExistenciaMangaKg).where(
+            ScmExistenciaMangaKg.unidad_fisica_kg_id.in_(unit_ids),
+            ScmExistenciaMangaKg.estado_logistico != "REVERSADA",
+        ).order_by(
+            ScmExistenciaMangaKg.recibida_at.desc(),
+            ScmExistenciaMangaKg.id.desc(),
+        )).all()
+        for row in existence_rows:
+            unit = units_by_id.get(row.unidad_fisica_kg_id)
+            if unit is None:
+                continue
+            if unit.recepcion_vigente_id is not None:
+                if row.id == unit.recepcion_vigente_id:
+                    existence_by_unit[unit.id] = row
+            elif unit.id not in existence_by_unit:
+                existence_by_unit[unit.id] = row
     shadows = session.scalars(select(ScmMesaInventarioManga).options(
         selectinload(ScmMesaInventarioManga.articulo).options(article_load),
     ).where(ScmMesaInventarioManga.codigo.in_(codes))).all()
@@ -1208,9 +1288,10 @@ def _pending_manga_details(session, codes):
         shadow = shadows_by_code.get(code)
         article = shadow.articulo if shadow is not None else (unit.articulo if unit is not None else None)
         existence = existence_by_unit.get(unit.id) if unit is not None else None
-        net = (
-            shadow.neto_kg if shadow is not None and shadow.neto_kg is not None
-            else existence.cantidad_fisica_kg if existence is not None else None
+        # The current canonical receipt is authoritative. A Mesa shadow is a
+        # fallback only for identities without a resolvable current receipt.
+        net = existence.cantidad_fisica_kg if existence is not None else (
+            shadow.neto_kg if shadow is not None else None
         )
         if net is None and unit is not None:
             net = unit.kg_verificados
@@ -1268,8 +1349,7 @@ def _reweigh_context(session, actor_id, session_obj, raw_code, *, lock=False, st
     article = session.get(ScmArticulo, unit.articulo_scm_id)
     return_evidence = _return_for_station_reweigh(session, unit, session_obj, station_id, lock=lock)
     if not in_cut:
-        scope = session_obj.piezas_json
-        article_ids = scope.get("article_ids") if isinstance(scope, dict) else None
+        article_ids = _session_article_ids(session_obj)
         piece_in_scope = (
             unit.articulo_scm_id in article_ids if article_ids is not None
             else article is not None and bool(_piece_names(article).intersection(_session_pieces(session_obj)))
@@ -1277,7 +1357,11 @@ def _reweigh_context(session, actor_id, session_obj, raw_code, *, lock=False, st
         if return_evidence is None or not piece_in_scope:
             raise ScmServiceError(
                 "PIECE_OUT_OF_SCOPE",
-                "La identidad no pertenece al corte de la sesión seleccionada.",
+                (
+                    "Esta combinación de pieza y color no está incluida en el conteo."
+                    if article_ids is not None
+                    else "La identidad no pertenece al corte de la sesión seleccionada."
+                ),
                 status_code=409,
                 details={"codigo": canonical_code},
             )
@@ -1345,7 +1429,9 @@ def vista_sesiones_repesaje(session, actor_id):
         query = query.where(ScmMesaInventarioSesion.zona_id.not_in(hidden_zones))
     rows = session.scalars(query.order_by(ScmMesaInventarioSesion.created_at.desc())).all()
     return {
-        "sesiones": [{"id": str(item.id), "nombre": item.nombre} for item in rows],
+        "sesiones": [{"id": str(item.id), "nombre": item.nombre,
+                      "piezas": _session_pieces(item),
+                      "variantes": _session_variants(session, item)} for item in rows],
         "zonas": [{"id": key, "nombre": name} for key, name in ZONES],
     }
 
@@ -1364,6 +1450,7 @@ def candidato_repesaje(session, actor_id, data, *, station_id=None):
         "sesion_id": str(session_obj.id),
         "pieza": context["pieza"],
         "color": context["color"],
+        "variantes": _session_variants(session, session_obj),
         "neto": _fmt(context["neto_anterior"]),
         "zona": requested_zone,
         "zona_anterior": previous,
@@ -1685,6 +1772,27 @@ def _operation(session, operation_id, endpoint, actor_id, data):
     return operation_id, None, operation
 
 
+def legacy_session_replay_available(session, operation_id, actor_id):
+    """Return whether an old name-scoped HTTP create may be replayed.
+
+    New C66 sessions must carry explicit piece-colour article IDs.  Existing
+    clients may still retry an already materialised legacy operation; the
+    dispatch path remains responsible for comparing the exact request
+    fingerprint and returning IDEMPOTENCY_CONFLICT on a payload mismatch.
+    """
+    try:
+        parsed = _uuid(operation_id)
+    except ScmServiceError:
+        return False
+    prior = session.get(ScmOperacion, parsed)
+    return bool(
+        prior is not None
+        and prior.endpoint == "POST /inventario/sesiones"
+        and prior.actor_id == actor_id
+        and prior.response_json is not None
+    )
+
+
 def _complete(session, operation_id, response, status=201):
     operation = session.get(ScmOperacion, operation_id)
     operation.response_json = copy.deepcopy(response)
@@ -1755,6 +1863,7 @@ def _state(session):
             "nombre": next(iter(_piece_names(article)), article.nombre),
             "nombre_color": article.nombre,
             "color": _article_color(article),
+            "color_hex": _article_color_hex(article),
         })
     article_load = selectinload(ScmMesaInventarioManga.articulo).options(
         selectinload(ScmArticulo.pieza_color).selectinload(ScmArticuloPiezaColor.pieza_color).selectinload(PiezaColor.color_produccion_rel),
@@ -1779,6 +1888,7 @@ def _state(session):
         if named:
             projected.update({
                 "nombre": item.nombre, "piezas": _session_pieces(item),
+                "variantes": _session_variants(session, item),
                 "esperadas": list(item.esperadas_json or []),
                 "no_habidas": [row.manga.codigo for row in session.scalars(select(ScmMesaInventarioNoHabida).where(ScmMesaInventarioNoHabida.sesion_id == item.id)).all()],
                 "pendientes_conteo": (
@@ -1812,6 +1922,7 @@ def _state(session):
         "sesiones": sessions, "pendientes": pending, "movimientos": movements,
         "preetiquetas": [],
         "conteo_por_pieza": True,
+        "alcance_por_articulo": True,
         "pendientes_conteo": sorted({code for item in session.scalars(select(ScmMesaInventarioSesion).where(ScmMesaInventarioSesion.estado == "ABIERTA")).all() if _is_named_session(item) for code in _named_pending(session, item)}),
     }
 
@@ -1852,13 +1963,15 @@ def _session_no_habida(session, session_obj, manga_id):
     ))
 
 
-def _review_summary(count, proposal):
+def _review_summary(count, proposal, session=None):
     closed = count.cierre_response_json or {}
     missing = len(closed.get("no_habidas", []))
     return {
         "id": str(count.id), "nombre": count.nombre, "estado": proposal.estado if proposal else count.estado,
         "zona": count.zona_id, "zona_nombre": ZONE_NAMES.get(count.zona_id, count.zona_id),
-        "piezas": _session_pieces(count), "corte_at": _iso(count.corte_at),
+        "piezas": _session_pieces(count),
+        "variantes": _session_variants(session, count) if session is not None else [],
+        "corte_at": _iso(count.corte_at),
         "esperadas": len(count.esperadas_json or []),
         "encontradas": closed.get("solicitud_revision", {}).get("encontradas_corte", closed.get("cantidad", 0)),
         "no_habidas": missing, "no_habidas_corte": missing,
@@ -1876,6 +1989,7 @@ def _review_summary(count, proposal):
 def _review_walk(session, count, readings):
     """Index closed rooms and open walks for the same pieces in this campaign."""
     by_piece = {}
+    by_article = {}
     by_code = {}
     query = select(
         ScmMesaInventarioSesion.id, ScmMesaInventarioSesion.nombre, ScmMesaInventarioSesion.piezas_json,
@@ -1884,7 +1998,10 @@ def _review_walk(session, count, readings):
     ).where(ScmMesaInventarioSesion.campana_id == count.campana_id)
     for item in session.execute(query):
         pieces = _session_pieces(item)
-        if pieces:
+        article_ids = _session_article_ids(item)
+        if article_ids is not None:
+            index, keys = by_article, article_ids
+        elif pieces:
             index, keys = by_piece, pieces
         elif item.nombre:
             index, keys = by_code, item.esperadas_json or []
@@ -1898,7 +2015,7 @@ def _review_walk(session, count, readings):
                 rooms.add("ABIERTA")
             elif item.cobertura_confirmada:
                 rooms.add(item.zona_id)
-    return by_piece, by_code
+    return by_piece, by_code, by_article
 
 
 def _review_movements(session, proposal):
@@ -2033,7 +2150,7 @@ def _revision_evidence(session, count, *, lock=False):
         visits.setdefault(session_id, set()).add(code)
         if session_id == count.id or _at_or_after(timestamp, cutoff):
             observed.add(code)
-    by_piece, by_code = _review_walk(session, count, visits)
+    by_piece, by_code, by_article = _review_walk(session, count, visits)
     marked = set(session.scalars(select(ScmMesaInventarioNoHabida.manga_id).where(ScmMesaInventarioNoHabida.sesion_id == count.id)))
     booked = {row["codigo"]: row for row in _review_movements(session, proposal)}
     movements = set(session.scalars(select(ScmMovimientoInventarioKg.referencia_id).where(
@@ -2141,6 +2258,8 @@ def _revision_evidence(session, count, *, lock=False):
         article = unit.articulo if unit else (manga.articulo if manga else None)
         piece_names = _piece_names(article) if article else set()
         rooms = set(by_code.get(code, ())).union(*(by_piece.get(piece, ()) for piece in piece_names))
+        if article is not None:
+            rooms.update(by_article.get(article.id, ()))
         existence = existences.get(unit.id) if unit else None
         balance = balances.get(existence.saldo_id) if existence else None
         state, explanation, blocking = _review_classification(
@@ -2223,7 +2342,7 @@ def _revision_evidence(session, count, *, lock=False):
         if sum(Decimal(item["neto_kg"]) for item in items) > free:
             for item in items:
                 item.update(aprobable=False, bloquea_sesion=True, motivo_bloqueo="El saldo libre de la pieza y color no alcanza para el ajuste completo.")
-    summary = _review_summary(count, proposal)
+    summary = _review_summary(count, proposal, session)
     cut_rows = [row for row in rows if not row.get("fuera_de_corte")]
     summary.update(encontradas=sum(row["estado"] in {"ENCONTRADA", "REPESADA", "AJUSTADA"} for row in cut_rows), no_habidas=len(marked),
                    no_habidas_corte=len(marked), no_habidas_vigentes=sum(row["estado"] == "NO_HABIDA" for row in cut_rows))
@@ -2310,7 +2429,7 @@ def vista_revision_sesiones(session, actor_id):
                 ScmUbicacionInventario.almacen_id.not_in(scope["warehouse_ids"])))
         requests = requests.where(ScmMesaInventarioSesion.zona_id.not_in(hidden_zones))
     # A list item describes the count at submission. Only opening it resolves live identities.
-    return {"sesiones": [_review_summary(item, item.revision_solicitud) for item in session.scalars(requests)]}
+    return {"sesiones": [_review_summary(item, item.revision_solicitud, session) for item in session.scalars(requests)]}
 
 
 def vista_revision_sesion(session, actor_id, session_id):
@@ -2337,7 +2456,7 @@ def vista_revision_sesion(session, actor_id, session_id):
                 explanation = ("Diferencia de repesaje aplicada." if movement_type == "AJUSTE_REPESAJE"
                                else "Baja por faltante registrada.")
                 row.update(estado="AJUSTADA", aprobable=False, motivo_bloqueo=explanation)
-        summary = _review_summary(count, proposal)
+        summary = _review_summary(count, proposal, session)
         summary.update(encontradas=found, no_habidas_vigentes=0)
         fingerprint = proposal.evidence_fingerprint
     else:
@@ -2574,11 +2693,17 @@ def vista_state_revision(session, actor_id):
         grouped.setdefault(row.manga.codigo, []).append(row)
     latest_rows = [rows[0] for rows in grouped.values()]
     coverage_by_piece = {}
+    coverage_by_article = {}
     coverage_sessions = session.scalars(select(ScmMesaInventarioSesion).where(
         ScmMesaInventarioSesion.nombre.is_not(None),
     )).all()
     for coverage_session in coverage_sessions:
         zones = {coverage_session.zona_id} if coverage_session.cobertura_confirmada else set()
+        article_ids = _session_article_ids(coverage_session)
+        for article_id in (article_ids or set()):
+            coverage_by_article.setdefault(article_id, set()).update(zones)
+        if article_ids is not None:
+            continue
         for piece in _session_pieces(coverage_session):
             coverage_by_piece.setdefault(piece, set()).update(zones)
     unit_ids = [row.manga.unidad_fisica_id for row in latest_rows if row.manga.unidad_fisica_id]
@@ -2631,6 +2756,8 @@ def vista_state_revision(session, actor_id):
         manga_payload = _manga_payload(row.manga)
         piece_names = _piece_names(row.manga.articulo)
         covered_zones = set().union(*(coverage_by_piece.get(piece, set()) for piece in piece_names)) if piece_names else set()
+        if row.manga.articulo_id in coverage_by_article:
+            covered_zones.update(coverage_by_article[row.manga.articulo_id])
         covered_zones.update(coverage_by_code.get(row.manga.codigo, set()))
         if not _session_pieces(row.sesion) and row.sesion.cobertura_confirmada:
             covered_zones.add(row.sesion.zona_id)
@@ -2776,6 +2903,7 @@ def _catalogo_conteo(session):
         "id": str(article.id), "codigo": article.codigo,
         "nombre": next(iter(_piece_names(article)), article.nombre),
         "nombre_color": article.nombre, "color": _article_color(article),
+        "color_hex": _article_color_hex(article),
     } for article in article_rows]
 
 
@@ -2798,8 +2926,10 @@ def vista_state_conteo(session, actor_id, session_id=None):
             ScmMesaInventarioSesion.estado,
         ).where(named).order_by(ScmMesaInventarioSesion.created_at.desc()))
         summaries = [{"id": str(row.id), "nombre": row.nombre, "zona": row.zona_id,
-                      "piezas": _session_pieces(row), "estado": row.estado, "resumen": True} for row in rows]
-        return {"conteo_por_pieza": True, "zonas": [{"id": key, "nombre": name} for key, name in ZONES],
+                      "piezas": _session_pieces(row), "variantes": _session_variants(session, row),
+                      "estado": row.estado, "resumen": True} for row in rows]
+        return {"conteo_por_pieza": True, "alcance_por_articulo": True,
+                "zonas": [{"id": key, "nombre": name} for key, name in ZONES],
                 "articulos": _catalogo_conteo(session), "sesiones": summaries}
     readings = selectinload(ScmMesaInventarioSesion.lecturas).selectinload(
         ScmMesaInventarioLectura.manga
@@ -2844,6 +2974,7 @@ def vista_state_conteo(session, actor_id, session_id=None):
             )
             projected.update({
                 "nombre": item.nombre, "piezas": _session_pieces(item),
+                "variantes": _session_variants(session, item),
                 "esperadas": sorted(expected), "no_habidas": sorted(missing),
                 "pendientes_conteo": pending_codes,
                 "pendientes_detalle": _pending_manga_details(session, pending_codes),
@@ -2866,7 +2997,7 @@ def label(session, actor_id, codigo):
 
 
 def _open_session(session, actor_id, data, operation_id):
-    named = "nombre" in data or "piezas" in data
+    named = "nombre" in data or "piezas" in data or "articulo_ids" in data
     actor = _count_actor(session, actor_id) if named else _actor(session, actor_id)
     raw_zones = data.get("zona")
     if isinstance(raw_zones, list):
@@ -2879,6 +3010,8 @@ def _open_session(session, actor_id, data, operation_id):
     key = _text(data.get("clave"), "clave")
     names = []
     article_ids = []
+    variant_labels = []
+    explicit_scope = "articulo_ids" in data
     name = None
     if named:
         if not isinstance(raw_zones, list):
@@ -2886,13 +3019,29 @@ def _open_session(session, actor_id, data, operation_id):
             # count from another permitted room.
             zones = [zone, *[item[0] for item in ZONES if item[0] != zone]]
         name = _text(data.get("nombre"), "nombre", max_length=160)
-        raw_pieces = data.get("piezas")
-        if not isinstance(raw_pieces, list) or not raw_pieces or any(not isinstance(piece, str) or not piece.strip() for piece in raw_pieces):
-            raise ScmServiceError("PIECES_REQUIRED", "piezas debe ser una lista no vacía.", status_code=422)
-        names = list(dict.fromkeys(piece.strip() for piece in raw_pieces))
-        articles = _named_articles(session, names)
-        article_ids = [article.id for article in articles]
-    operation_payload = {"zona": zone, "zonas": zones, "clave": key, "nombre": name, "piezas": names}
+        if explicit_scope and "piezas" in data:
+            raise ScmServiceError("MIXED_SCOPE", "Elige articulo_ids o piezas, no ambos.", status_code=422)
+        if explicit_scope:
+            articles = _explicit_articles(session, data.get("articulo_ids"))
+            article_ids = [article.id for article in articles]
+            names = list(dict.fromkeys(next(iter(sorted(_piece_names(article))), article.nombre) for article in articles))
+            variant_labels = [{
+                "articulo_id": str(article.id),
+                "pieza": next(iter(sorted(_piece_names(article))), article.nombre),
+                "color": _article_color(article),
+                "codigo": article.codigo,
+            } for article in articles]
+        else:
+            raw_pieces = data.get("piezas")
+            if not isinstance(raw_pieces, list) or not raw_pieces or any(not isinstance(piece, str) or not piece.strip() for piece in raw_pieces):
+                raise ScmServiceError("PIECES_REQUIRED", "piezas debe ser una lista no vacía.", status_code=422)
+            names = list(dict.fromkeys(piece.strip() for piece in raw_pieces))
+            articles = _named_articles(session, names)
+            article_ids = [article.id for article in articles]
+    operation_payload = {"zona": zone, "zonas": zones, "clave": key, "nombre": name,
+                         "piezas": names}
+    if explicit_scope:
+        operation_payload["articulo_ids"] = article_ids
     op_id, replay, status = _operation(session, operation_id, "POST /inventario/sesiones", actor.id, operation_payload)
     if replay is not None:
         return replay, status
@@ -2902,14 +3051,17 @@ def _open_session(session, actor_id, data, operation_id):
     saldo_snapshot = _snapshot_named_balances(session, article_ids) if named else {}
     value = ScmMesaInventarioSesion(
         campana_id=campaign.id, zona_id=zone, clave=key, creado_por_id=actor.id,
-        nombre=name, piezas_json={"names": names, "article_ids": article_ids} if named else [],
+        nombre=name, piezas_json={"names": names, "article_ids": article_ids,
+                                  **({"variantes": variant_labels} if explicit_scope else {})} if named else [],
         esperadas_json=expected, zonas_json=zones, saldo_snapshot_json=saldo_snapshot, corte_at=cutoff,
     )
     session.add(value)
     session.flush()
     response = {"id": str(value.id), "zona": zone, "zonas": zones, "estado": value.estado}
     if named:
-        response.update({"nombre": name, "piezas": names, "esperadas": expected})
+        response.update({"nombre": name, "piezas": names, "esperadas": expected,
+                         "variantes": _session_variants(session, value),
+                         "alcance_por_articulo": explicit_scope})
     return _complete(session, op_id, response, 201)
 
 
@@ -2921,9 +3073,21 @@ def _read_session(session, actor_id, session_id, data, operation_id):
     code = _text(data.get("codigo"), "codigo")
     manga = _manga_by_code(session, code, lock=True)
     if _is_named_session(obj):
-        article_names = set(_session_pieces(obj))
-        if not (_piece_names(manga.articulo) & article_names):
-            raise ScmServiceError("PIECE_OUT_OF_SCOPE", "La pieza no pertenece al alcance de esta sesión.", status_code=409)
+        article_ids = _session_article_ids(obj)
+        in_scope = (
+            manga.articulo_id in article_ids if article_ids is not None
+            else bool(_piece_names(manga.articulo).intersection(_session_pieces(obj)))
+        )
+        if not in_scope:
+            raise ScmServiceError(
+                "PIECE_OUT_OF_SCOPE",
+                (
+                    "Esta combinación de pieza y color no está incluida en el conteo."
+                    if article_ids is not None
+                    else "La pieza no pertenece al alcance de esta sesión."
+                ),
+                status_code=409,
+            )
         if manga.estado == "BAJA_NO_RECUPERABLE":
             raise ScmServiceError("MANGA_BLOCKED", "La manga está bloqueada por una causa no recuperable.", status_code=409)
     operation_data = {"session_id": str(obj.id), "codigo": manga.codigo, "confirmar_zona": data.get("confirmar_zona"), "zona_anterior": data.get("zona_anterior")}
