@@ -229,23 +229,64 @@ def kg_piece_selector_key(pieza_id):
     return f"{selector_kind}:{selector_number}"
 
 
+def kg_piece_selector_keys(pieza_id):
+    """Normalize a CSV selector to a deterministic, duplicate-free scope."""
+    if pieza_id is None or not str(pieza_id).strip():
+        return ()
+    values = [part.strip() for part in str(pieza_id).split(",")]
+    if any(not value for value in values):
+        raise ScmServiceError(
+            "INVALID_PIEZA_ID",
+            "pieza_id debe ser un identificador PIEZA/WIP/ARTICULO válido.",
+            status_code=422,
+        )
+    return tuple(sorted({kg_piece_selector_key(value) for value in values}))
+
+
+def kg_piece_selector_scope(pieza_id):
+    """Return the canonical cursor scope without putting a long CSV in it."""
+    keys = kg_piece_selector_keys(pieza_id)
+    if not keys:
+        return None
+    if len(keys) == 1:
+        return keys[0]
+    digest = hashlib.sha256(",".join(keys).encode("utf-8")).hexdigest()[:16]
+    return f"SET:{digest}"
+
+
 def kg_article_selector(pieza_id):
     """Build the shared master-piece/WIP selector for read-only views."""
-    selector_key = kg_piece_selector_key(pieza_id)
-    if selector_key is None:
+    selector_keys = kg_piece_selector_keys(pieza_id)
+    if not selector_keys:
         return None
-    selector_kind, selector_value = selector_key.split(":", 1)
-    selector_number = int(selector_value)
-    if selector_kind == "PIEZA":
+    piece_ids = []
+    wip_ids = []
+    article_ids = []
+    for selector_key in selector_keys:
+        selector_kind, selector_value = selector_key.split(":", 1)
+        selector_number = int(selector_value)
+        if selector_kind == "PIEZA":
+            piece_ids.append(selector_number)
+        elif selector_kind == "WIP":
+            wip_ids.append(selector_number)
+        else:
+            article_ids.append(selector_number)
+    clauses = []
+    if piece_ids:
         piece_articles = (
             select(ScmArticuloPiezaColor.articulo_id)
             .join(PiezaColor, PiezaColor.sku == ScmArticuloPiezaColor.pieza_color_sku)
-            .where(PiezaColor.pieza_id == selector_number)
+            .where(PiezaColor.pieza_id.in_(piece_ids))
         )
-        return ScmArticulo.id.in_(piece_articles)
-    if selector_kind == "WIP":
-        return (ScmArticulo.id == selector_number) & (ScmArticulo.clase == CLASE_SUBENSAMBLE_WIP)
-    return ScmArticulo.id == selector_number
+        clauses.append(ScmArticulo.id.in_(piece_articles))
+    if wip_ids:
+        clauses.append(
+            (ScmArticulo.id.in_(wip_ids))
+            & (ScmArticulo.clase == CLASE_SUBENSAMBLE_WIP)
+        )
+    if article_ids:
+        clauses.append(ScmArticulo.id.in_(article_ids))
+    return or_(*clauses)
 
 
 def latest_kg_movement_at(session, balance_ids):
@@ -548,7 +589,7 @@ def _read_metadata(scope):
     }
 
 
-def list_kg_balances(session, *, actor_id):
+def list_kg_balances(session, *, actor_id, pieza_id=None):
     from app.services.scm_service_support import load_actor
     from app.services.scm_warehouse_scope_service import warehouse_scope
     load_actor(session, actor_id, capability="INVENTARIO_VER")
@@ -557,6 +598,9 @@ def list_kg_balances(session, *, actor_id):
     scoped = _scope_filter(scope, ScmArticulo.clase)
     if scoped is not None:
         query = query.where(scoped)
+    article_filter = kg_article_selector(pieza_id)
+    if article_filter is not None:
+        query = query.where(article_filter)
     balances = session.scalars(query).all()
     latest = latest_kg_movement_at(session, [item.id for item in balances])
     items = []
@@ -685,7 +729,7 @@ def explore_kg_movements(session, *, actor_id, query=None, location=None, sort="
         article_filter=kg_article_selector(pieza_id),
     )
     limit = _page_limit(limit)
-    selector_key = kg_piece_selector_key(pieza_id)
+    selector_key = kg_piece_selector_scope(pieza_id)
     ledger = "MOVIMIENTOS_PIEZAS_WIP_KG"
     if selector_key:
         ledger = f"{ledger}:{selector_key}"
@@ -720,7 +764,7 @@ def explore_kg_movements(session, *, actor_id, query=None, location=None, sort="
     }
 
 
-def kg_balance_selection(session, actor_id, query, location, warehouse_id, stock_filter, sort):
+def kg_balance_selection(session, actor_id, query, location, warehouse_id, stock_filter, sort, article_filter=None):
     from app.services.scm_service_support import load_actor
     from app.services.scm_warehouse_scope_service import warehouse_scope
     load_actor(session, actor_id, capability="INVENTARIO_VER")
@@ -735,6 +779,7 @@ def kg_balance_selection(session, actor_id, query, location, warehouse_id, stock
     conditions = [ScmArticulo.clase.in_(sorted(KG_CLASSES)), ScmArticulo.unidad_inventario == "KG"]
     scoped = _scope_filter(scope, ScmArticulo.clase)
     if scoped is not None: conditions.append(scoped)
+    if article_filter is not None: conditions.append(article_filter)
     pattern = _search_pattern(query)
     if pattern:
         conditions.append(or_(
@@ -768,14 +813,18 @@ def kg_balance_selection(session, actor_id, query, location, warehouse_id, stock
     return conditions, scope, primary, ordering, free
 
 
-def explore_kg_balances(session, *, actor_id, query=None, location=None, warehouse_id=None, stock_filter="TODOS", sort="CODIGO", limit=25, cursor=None):
+def explore_kg_balances(session, *, actor_id, query=None, location=None, warehouse_id=None, stock_filter="TODOS", sort="CODIGO", limit=25, cursor=None, pieza_id=None):
     sort = str(sort or "CODIGO").strip().upper()
     stock_filter = str(stock_filter or "TODOS").strip().upper()
+    article_filter = kg_article_selector(pieza_id)
     conditions, scope, primary, ordering, free = kg_balance_selection(
         session, actor_id, query, location, warehouse_id, stock_filter, sort,
+        article_filter=article_filter,
     )
     safe_limit = _page_limit(limit)
-    decoded_cursor = _decode_inventory_cursor(cursor, ledger="PIEZAS_WIP_KG", sort=sort)
+    selector_scope = kg_piece_selector_scope(pieza_id)
+    ledger = "PIEZAS_WIP_KG" if selector_scope is None else f"PIEZAS_WIP_KG:{selector_scope}"
+    decoded_cursor = _decode_inventory_cursor(cursor, ledger=ledger, sort=sort)
     page_after = _cursor_condition(
         decoded_cursor,
         sort=sort,
@@ -850,12 +899,13 @@ def explore_kg_balances(session, *, actor_id, query=None, location=None, warehou
             "ACTUALIZADO": last["updated_at"].isoformat(),
         }[sort]
         next_cursor = _encode_inventory_cursor(
-            ledger="PIEZAS_WIP_KG", sort=sort, value=value, row_id=last["id"],
+            ledger=ledger, sort=sort, value=value, row_id=last["id"],
         )
     return {
         "items": items, "unidad": "KG", "unidad_inventario": "KG",
         "page": {"next_cursor": next_cursor, "limit": safe_limit, "has_more": next_cursor is not None, "total": int(total)},
         "filters": {"kardex": "PIEZAS_WIP", "unidad": "KG", "q": str(query or "").strip(),
+                    "pieza_id": ",".join(kg_piece_selector_keys(pieza_id)) or None,
                     "ubicacion": str(location or "").strip().upper() or None,
                     "almacen_id": str(warehouse_id).strip() if warehouse_id else None,
                     "disponibilidad": stock_filter, "ordenar": sort},
@@ -894,6 +944,7 @@ def kg_summary_payload(session, *, actor_id, include_locations=False):
             select(
                 balance.id.label("balance_id"),
                 balance.articulo_scm_id.label("article_id"),
+                ScmArticulo.codigo.label("article_code"),
                 ScmArticulo.clase.label("class_name"),
                 ScmArticulo.nombre.label("article_name"),
             )
@@ -907,8 +958,20 @@ def kg_summary_payload(session, *, actor_id, include_locations=False):
             )
         ).mappings().all()
         identities = _kg_row_metadata(session, scoped_rows)
+        articles = {}
         catalog = {}
         for row in scoped_rows:
+            article_id = row["article_id"]
+            article_key = (
+                f"WIP:{article_id}"
+                if row["class_name"] == CLASE_SUBENSAMBLE_WIP
+                else f"ARTICULO:{article_id}"
+            )
+            articles[article_key] = {
+                "id": article_key,
+                "nombre": row["article_name"],
+                "codigo": row["article_code"],
+            }
             identity = identities.get(row["balance_id"], {})
             key = identity.get("pieza_clave")
             if key and key not in catalog:
@@ -918,5 +981,8 @@ def kg_summary_payload(session, *, actor_id, include_locations=False):
                 }
                 if identity.get("pieza_codigo"):
                     catalog[key]["codigo"] = identity["pieza_codigo"]
+        payload["articulos"] = sorted(
+            articles.values(), key=lambda item: (item["nombre"], item["id"]),
+        )
         payload["piezas"] = sorted(catalog.values(), key=lambda item: (item["nombre"], item["id"]))
     return payload

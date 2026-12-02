@@ -43,7 +43,7 @@ def test_kardex_piezas_solo_incluye_piezas_y_wip_en_kg(app, client, scm_config):
         return response.get_json()
 
     resumen = consultar("resumen")
-    assert set(resumen) == {"as_of", "piezas_kg", "ubicaciones", "piezas"}
+    assert set(resumen) == {"as_of", "piezas_kg", "ubicaciones", "piezas", "articulos"}
     assert resumen["ubicaciones"] == [{"codigo": "PZ-KG", "nombre": "Piezas"}]
     assert datetime.fromisoformat(resumen["as_of"]).tzinfo is not None
     assert [float(fila["fisico"]) for fila in resumen["piezas_kg"]] == [7.0]

@@ -568,7 +568,9 @@ def presentacion_comercial_actualizar(presentation_id):
 def inventario_saldos_listar():
     if request.args.get("unidad", "UN").strip().upper() == "KG":
         from app.services.scm_kg_service import list_kg_balances
-        return jsonify(list_kg_balances(db.session, actor_id=_actor_id()))
+        return jsonify(list_kg_balances(
+            db.session, actor_id=_actor_id(), pieza_id=request.args.get("pieza_id"),
+        ))
     return jsonify(list_inventory_balances(
         db.session,
         actor_id=_actor_id(),
@@ -584,6 +586,7 @@ def inventario_explorador():
             location=request.args.get("ubicacion"), stock_filter=request.args.get("disponibilidad", "TODOS"),
             warehouse_id=request.args.get("almacen_id"),
             sort=request.args.get("ordenar", "CODIGO"), limit=request.args.get("limite", 25), cursor=request.args.get("cursor"),
+            pieza_id=request.args.get("pieza_id"),
         ))
     return jsonify(explore_inventory_balances(
         db.session,
@@ -611,7 +614,7 @@ def inventario_kardex_piezas_exportar():
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M")
     suffix = f"-{table}" if table else ""
     if pieza_id:
-        suffix += f"-pieza-{pieza_id}"
+        suffix += "-seleccion-multiple" if "," in pieza_id else f"-pieza-{pieza_id.replace(':', '-')}"
     return send_file(
         workbook,
         mimetype=XLSX_MIMETYPE,

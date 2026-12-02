@@ -356,6 +356,98 @@ def test_kardex_resumen_expone_catalogo_estable_y_exporta_todo(app, client, scm_
         assert filtered_book["Movimientos"].max_row == 2
 
 
+def test_kardex_acepta_seleccion_multiple_or_en_saldos_movimientos_excel_y_resumen_global(
+    app, client, scm_config,
+):
+    actor_id, article_id, wip_id, _ = _catalog_fixture(app)
+    from app.models.producto import PiezaColor
+    with app.app_context():
+        master_piece_id = PiezaColor.query.filter_by(sku="PC-KARDEX-001").one().pieza_id
+    headers = _headers(actor_id)
+    selector = f"ARTICULO:{article_id},WIP:{wip_id}"
+
+    balances = client.get(
+        "/api/scm/v1/inventario/explorador",
+        headers=headers,
+        query_string={"kardex": "PIEZAS_WIP", "unidad": "KG", "pieza_id": selector},
+    )
+    assert balances.status_code == 200
+    assert {row["articulo_scm_id"] for row in balances.get_json()["items"]} == {article_id, wip_id}
+    listed_balances = client.get(
+        "/api/scm/v1/inventario/saldos",
+        headers=headers,
+        query_string={"unidad": "KG", "pieza_id": f"ARTICULO:{article_id}"},
+    )
+    assert listed_balances.status_code == 200
+    assert {row["articulo_scm_id"] for row in listed_balances.get_json()["items"]} == {article_id}
+    numeric_piece = client.get(
+        "/api/scm/v1/inventario/explorador",
+        headers=headers,
+        query_string={"kardex": "PIEZAS_WIP", "unidad": "KG", "pieza_id": str(master_piece_id)},
+    )
+    assert numeric_piece.status_code == 200
+    assert {row["articulo_scm_id"] for row in numeric_piece.get_json()["items"]} == {article_id}
+
+    movements = client.get(
+        "/api/scm/v1/inventario/movimientos",
+        headers=headers,
+        query_string={"kardex": "PIEZAS_WIP", "unidad": "KG", "pieza_id": selector},
+    )
+    assert movements.status_code == 200
+    assert movements.get_json()["page"]["total"] == 2
+
+    duplicate_scope = client.get(
+        "/api/scm/v1/inventario/movimientos",
+        headers=headers,
+        query_string={
+            "kardex": "PIEZAS_WIP", "unidad": "KG",
+            "pieza_id": f"PIEZA:{master_piece_id},ARTICULO:{article_id}",
+        },
+    )
+    assert duplicate_scope.status_code == 200
+    assert duplicate_scope.get_json()["page"]["total"] == 1
+
+    first_page = client.get(
+        "/api/scm/v1/inventario/movimientos",
+        headers=headers,
+        query_string={
+            "kardex": "PIEZAS_WIP", "unidad": "KG", "limite": 1,
+            "pieza_id": f"WIP:{wip_id},ARTICULO:{article_id}",
+        },
+    )
+    assert first_page.status_code == 200
+    second_page = client.get(
+        "/api/scm/v1/inventario/movimientos",
+        headers=headers,
+        query_string={
+            "kardex": "PIEZAS_WIP", "unidad": "KG", "limite": 1,
+            "pieza_id": selector, "cursor": first_page.get_json()["page"]["next_cursor"],
+        },
+    )
+    assert second_page.status_code == 200
+
+    summary = client.get(
+        "/api/scm/v1/inventario/resumen",
+        headers=headers,
+        query_string={"kardex": "PIEZAS_WIP", "unidad": "KG"},
+    )
+    assert summary.status_code == 200
+    articles = summary.get_json()["articulos"]
+    assert {entry["id"] for entry in articles} == {f"ARTICULO:{article_id}", f"WIP:{wip_id}"}
+    assert {entry["codigo"] for entry in articles} == {"PC-KARDEX-001", "WIP-KARDEX-001"}
+    assert {entry["nombre"] for entry in articles} == {"Tapa Kardex ROJO", "Subensamble Kardex"}
+
+    exported = client.get(
+        "/api/scm/v1/inventario/kardex-piezas/exportar",
+        headers=headers,
+        query_string={"tabla": "movimientos", "pieza_id": selector},
+    )
+    assert exported.status_code == 200
+    rows = list(load_workbook(BytesIO(exported.data), read_only=False)["Movimientos"].values)
+    assert len(rows) == 3
+    assert {row[rows[0].index("Artículo SCM ID")] for row in rows[1:]} == {article_id, wip_id}
+
+
 def test_kardex_export_sin_filas_conserva_dos_hojas_sin_filtros(app, client, scm_config):
     actor_id, _, _, _ = _catalog_fixture(app)
     response = client.get(
