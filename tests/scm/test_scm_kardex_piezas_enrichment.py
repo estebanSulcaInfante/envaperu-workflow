@@ -148,6 +148,92 @@ def test_kardex_enriquece_pieza_color_sin_atribuir_wip(app, client, scm_config):
     assert movement_rows[wip_id]["pieza_id"] is None
 
 
+def test_kardex_pieza_drilldown_usa_identidad_maestra_y_ultima_fecha(app, client, scm_config):
+    actor_id, _, wip_id, balance_ids = _catalog_fixture(app)
+    from app.models.producto import ColorProduccion, FamiliaColor, PiezaColor
+    from app.models.scm_articulos import ScmArticulo
+    from app.models.scm_auditoria import ScmOperacion
+    from app.models.scm_inventory import ScmUbicacionInventario
+    from app.models.scm_inventory_kg import ScmMovimientoInventarioKg, ScmSaldoInventarioKg
+
+    with app.app_context():
+        movement = ScmMovimientoInventarioKg.query.filter_by(saldo_id=balance_ids[0]).one()
+        movement.created_at = datetime(2026, 11, 30, 18, 45, tzinfo=timezone.utc)
+        color = ColorProduccion.query.filter_by(hex_referencia="#AA0011").one()
+        family = FamiliaColor(codigo=9902, nombre="METAL-KARDEX")
+        db.session.add(family)
+        db.session.flush()
+        # The fixture's master piece is resolved from the existing variant.
+        master_piece_id = PiezaColor.query.filter_by(sku="PC-KARDEX-001").one().pieza_id
+        blue = ColorProduccion(color_base_id=color.color_base_id, familia_color_id=family.id, hex_referencia="#0000AA")
+        variant = PiezaColor(sku="PC-KARDEX-002", piezas="Tapa Kardex Azul", pieza_id=master_piece_id, color_produccion_id=blue.id)
+        db.session.add(variant)
+        second_location = ScmUbicacionInventario(codigo="PZ-KARDEX-A2", nombre="Kardex A2")
+        db.session.add(second_location)
+        db.session.flush()
+        second_article = ScmArticulo.query.filter_by(codigo="PC-KARDEX-002").one()
+        second_balance = ScmSaldoInventarioKg(articulo_scm_id=second_article.id, ubicacion_id=second_location.id, cantidad_fisica_kg=5)
+        db.session.add(second_balance)
+        db.session.flush()
+        operation = ScmOperacion(operation_id=uuid4(), endpoint="test/kardex-drilldown", actor_id=actor_id, request_sha256="0" * 64, estado_http=201, response_json={})
+        db.session.add(operation)
+        db.session.add(ScmMovimientoInventarioKg(saldo_id=second_balance.id, tipo="INGRESO_PRODUCCION", cantidad_delta_kg=5, saldo_fisico_resultante_kg=5, motivo="Muestra", actor_id=actor_id, operation_id=operation.operation_id, projection_sha256="0" * 64, peso_neto_snapshot_kg=5, pesada_at_snapshot=datetime(2026, 12, 1, tzinfo=timezone.utc)))
+        db.session.commit()
+        piece_id = master_piece_id
+
+    headers = _headers(actor_id)
+    balances = client.get("/api/scm/v1/inventario/explorador", headers=headers, query_string={"kardex": "PIEZAS_WIP", "unidad": "KG"})
+    assert balances.status_code == 200
+    rows = balances.get_json()["items"]
+    selected = [row for row in rows if row.get("pieza_id") == piece_id]
+    assert len(selected) == 2
+    assert {row["ubicacion"]["codigo"] for row in selected} == {"PZ-KARDEX-A1", "PZ-KARDEX-A2"}
+    assert all(row["ultimo_movimiento_at"] for row in selected)
+
+    movements = client.get("/api/scm/v1/inventario/movimientos", headers=headers, query_string={"kardex": "PIEZAS_WIP", "unidad": "KG", "pieza_id": f"PIEZA:{piece_id}"})
+    assert movements.status_code == 200
+    assert {row["pieza_id"] for row in movements.get_json()["items"]} == {piece_id}
+    assert len(movements.get_json()["items"]) == 2
+
+    first_page = client.get(
+        "/api/scm/v1/inventario/movimientos",
+        headers=headers,
+        query_string={
+            "kardex": "PIEZAS_WIP", "unidad": "KG", "pieza_id": f"PIEZA:{piece_id}", "limite": 1,
+        },
+    )
+    assert first_page.status_code == 200
+    cursor = first_page.get_json()["page"]["next_cursor"]
+    assert cursor
+    second_page = client.get(
+        "/api/scm/v1/inventario/movimientos",
+        headers=headers,
+        query_string={
+            "kardex": "PIEZAS_WIP", "unidad": "KG", "pieza_id": f"PIEZA:{piece_id}",
+            "limite": 1, "cursor": cursor,
+        },
+    )
+    assert second_page.status_code == 200
+    assert len(second_page.get_json()["items"]) == 1
+    other_scope = client.get(
+        "/api/scm/v1/inventario/movimientos",
+        headers=headers,
+        query_string={
+            "kardex": "PIEZAS_WIP", "unidad": "KG", "pieza_id": f"WIP:{wip_id}",
+            "limite": 1, "cursor": cursor,
+        },
+    )
+    assert other_scope.status_code == 400
+    assert other_scope.get_json()["error"]["code"] == "INVALID_INVENTORY_CURSOR"
+
+    exported = client.get("/api/scm/v1/inventario/kardex-piezas/exportar", headers=headers, query_string={"tabla": "movimientos", "pieza_id": f"PIEZA:{piece_id}"})
+    assert exported.status_code == 200
+    workbook = load_workbook(BytesIO(exported.data), read_only=False)
+    sheet_rows = list(workbook["Movimientos"].values)
+    assert len(sheet_rows) == 3
+    assert {row[sheet_rows[0].index("Pieza ID")] for row in sheet_rows[1:]} == {piece_id}
+
+
 def test_kardex_legacy_pieza_no_promueve_sku_a_pieza_base(app, client, scm_config):
     actor_id, _, _, _ = _catalog_fixture(app)
     from app.models.producto import ColorProduccion, PiezaColor

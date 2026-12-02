@@ -19,6 +19,7 @@ from app.models.scm_articulos import (
 )
 from app.models.scm_inventory import ScmSaldoInventario, ScmUnidadLogisticaInventario, ScmUbicacionInventario
 from app.models.scm_inventory_kg import (
+    _iso,
     ScmExistenciaMangaKg,
     ScmMovimientoInventarioKg,
     ScmRetiroArmadoKgItem,
@@ -200,6 +201,68 @@ def deactivate_article_from_kg(session, *, article_id):
 
 def kg_balance_payload(balance):
     return balance.to_dict()
+
+
+def kg_piece_selector_key(pieza_id):
+    """Return the canonical scope key shared by API filtering and cursors."""
+    if pieza_id is None:
+        return None
+    selector = str(pieza_id).strip().upper()
+    if ":" in selector:
+        selector_kind, selector_value = selector.split(":", 1)
+    else:
+        selector_kind, selector_value = "PIEZA", selector
+    try:
+        selector_number = int(selector_value)
+    except (TypeError, ValueError) as exc:
+        raise ScmServiceError(
+            "INVALID_PIEZA_ID",
+            "pieza_id debe ser un identificador PIEZA/WIP/ARTICULO válido.",
+            status_code=422,
+        ) from exc
+    if selector_number <= 0 or selector_kind not in {"PIEZA", "WIP", "ARTICULO"}:
+        raise ScmServiceError(
+            "INVALID_PIEZA_ID",
+            "pieza_id debe ser un identificador PIEZA/WIP/ARTICULO válido.",
+            status_code=422,
+        )
+    return f"{selector_kind}:{selector_number}"
+
+
+def kg_article_selector(pieza_id):
+    """Build the shared master-piece/WIP selector for read-only views."""
+    selector_key = kg_piece_selector_key(pieza_id)
+    if selector_key is None:
+        return None
+    selector_kind, selector_value = selector_key.split(":", 1)
+    selector_number = int(selector_value)
+    if selector_kind == "PIEZA":
+        piece_articles = (
+            select(ScmArticuloPiezaColor.articulo_id)
+            .join(PiezaColor, PiezaColor.sku == ScmArticuloPiezaColor.pieza_color_sku)
+            .where(PiezaColor.pieza_id == selector_number)
+        )
+        return ScmArticulo.id.in_(piece_articles)
+    if selector_kind == "WIP":
+        return (ScmArticulo.id == selector_number) & (ScmArticulo.clase == CLASE_SUBENSAMBLE_WIP)
+    return ScmArticulo.id == selector_number
+
+
+def latest_kg_movement_at(session, balance_ids):
+    """Return one grouped latest-movement lookup for a page/export snapshot."""
+    balance_ids = {value for value in balance_ids if value is not None}
+    if not balance_ids:
+        return {}
+    return {
+        saldo_id: created_at
+        for saldo_id, created_at in session.execute(
+            select(
+                ScmMovimientoInventarioKg.saldo_id,
+                func.max(ScmMovimientoInventarioKg.created_at),
+            ).where(ScmMovimientoInventarioKg.saldo_id.in_(balance_ids))
+            .group_by(ScmMovimientoInventarioKg.saldo_id)
+        )
+    }
 
 
 def kg_movement_payload(movement, metadata=None):
@@ -494,7 +557,14 @@ def list_kg_balances(session, *, actor_id):
     scoped = _scope_filter(scope, ScmArticulo.clase)
     if scoped is not None:
         query = query.where(scoped)
-    return {"items": [item.to_dict() for item in session.scalars(query).all()], "unidad": "KG", "unidad_inventario": "KG"}
+    balances = session.scalars(query).all()
+    latest = latest_kg_movement_at(session, [item.id for item in balances])
+    items = []
+    for item in balances:
+        payload = item.to_dict()
+        payload["ultimo_movimiento_at"] = _iso(latest[item.id]) if latest.get(item.id) else None
+        items.append(payload)
+    return {"items": items, "unidad": "KG", "unidad_inventario": "KG"}
 
 
 def _kg_movement_query(session, actor_id):
@@ -579,13 +649,15 @@ def _movement_date_scope(fecha_desde=None, fecha_hasta=None):
     }
 
 
-def kg_movement_selection(session, actor_id, query, location, sort, fecha_desde=None, fecha_hasta=None):
+def kg_movement_selection(session, actor_id, query, location, sort, fecha_desde=None, fecha_hasta=None, article_filter=None):
     movement = ScmMovimientoInventarioKg
     statement, scope = _kg_movement_query(session, actor_id)
     sort = str(sort).strip().upper()
     if sort not in {"RECIENTES", "ANTIGUOS"}:
         raise ScmServiceError("INVALID_INVENTORY_SORT", "Orden de movimientos no válido.", status_code=400)
     statement = statement.where(ScmArticulo.clase.in_(KG_CLASSES), ScmArticulo.unidad_inventario == "KG")
+    if article_filter is not None:
+        statement = statement.where(article_filter)
     if location:
         statement = statement.where(ScmUbicacionInventario.codigo == location.strip().upper())
     start, end = _movement_date_bounds(fecha_desde, fecha_hasta)
@@ -604,15 +676,19 @@ def kg_movement_selection(session, actor_id, query, location, sort, fecha_desde=
 
 
 def explore_kg_movements(session, *, actor_id, query=None, location=None, sort="RECIENTES", limit=25, cursor=None,
-                          fecha_desde=None, fecha_hasta=None):
+                          fecha_desde=None, fecha_hasta=None, pieza_id=None):
     movement = ScmMovimientoInventarioKg
     sort = str(sort).strip().upper()
     date_scope = _movement_date_scope(fecha_desde, fecha_hasta)
     statement, scope, ordering = kg_movement_selection(
         session, actor_id, query, location, sort, fecha_desde=fecha_desde, fecha_hasta=fecha_hasta,
+        article_filter=kg_article_selector(pieza_id),
     )
     limit = _page_limit(limit)
+    selector_key = kg_piece_selector_key(pieza_id)
     ledger = "MOVIMIENTOS_PIEZAS_WIP_KG"
+    if selector_key:
+        ledger = f"{ledger}:{selector_key}"
     decoded = _decode_inventory_cursor(cursor, ledger=ledger, sort=sort, date_scope=date_scope)
     total = session.scalar(statement.with_only_columns(func.count(movement.id)))
     after = _cursor_condition(decoded, sort=sort, primary=movement.created_at, row_id=movement.id)
@@ -746,6 +822,7 @@ def explore_kg_balances(session, *, actor_id, query=None, location=None, warehou
         }
         for row in visible
     ])
+    latest = latest_kg_movement_at(session, [row["id"] for row in visible])
     items = [{
         "id": str(row["id"]), "articulo_scm_id": row["article_id"],
         "articulo": {"codigo": row["code"], "nombre": row["name"], "clase": row["class_name"], "unidad": "KG", "unidad_inventario": "KG"},
@@ -759,6 +836,7 @@ def explore_kg_balances(session, *, actor_id, query=None, location=None, warehou
         "cantidad_disponible_kg": format(Decimal(row["free"]).quantize(Decimal("0.001")), "f"),
         "cantidad_comprometida_kg": format(Decimal(row["reserved"]).quantize(Decimal("0.001")), "f"),
         "atributo_proceso": row["process_attribute"],
+        "ultimo_movimiento_at": _iso(latest[row["id"]]) if latest.get(row["id"]) else None,
         "unidad": "KG", "unidad_inventario": "KG", "version": row["version"],
         "updated_at": row["updated_at"].isoformat() if row["updated_at"] else None,
         **row_metadata.get(row["id"], {}),

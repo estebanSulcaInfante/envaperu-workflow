@@ -14,14 +14,14 @@ from app.models.scm_articulos import ScmArticulo
 from app.models.scm_inventory import ScmUbicacionInventario
 from app.models.scm_inventory_kg import ScmSaldoInventarioKg
 from app.models.scm_inventory_operations import ScmAlmacen
-from app.models.producto import PiezaColor
-from app.models.scm_articulos import ScmArticuloPiezaColor
 from app.services.scm_service_support import ScmServiceError, load_actor
 from app.services.scm_kg_service import (
     _kg_row_metadata,
     _kg_movement_row_metadata,
+    kg_article_selector,
     kg_balance_selection,
     kg_movement_selection,
+    latest_kg_movement_at,
 )
 
 
@@ -73,34 +73,6 @@ def _write_sheet(workbook, title, headers, rows, table_name):
     return sheet
 
 
-def _article_selector(pieza_id):
-    if pieza_id is None:
-        return None
-    selector = str(pieza_id).strip().upper()
-    if ":" in selector:
-        selector_kind, selector_value = selector.split(":", 1)
-    else:
-        selector_kind, selector_value = "PIEZA", selector
-    try:
-        selector_number = int(selector_value)
-    except (TypeError, ValueError) as exc:
-        raise ScmServiceError("INVALID_PIEZA_ID", "pieza_id debe ser un identificador PIEZA/WIP/ARTICULO válido.", status_code=422) from exc
-    if selector_number <= 0 or selector_kind not in {"PIEZA", "WIP", "ARTICULO"}:
-        raise ScmServiceError("INVALID_PIEZA_ID", "pieza_id debe ser un identificador PIEZA/WIP/ARTICULO válido.", status_code=422)
-    if selector_kind == "PIEZA":
-        piece_articles = (
-            select(ScmArticuloPiezaColor.articulo_id)
-            .join(PiezaColor, PiezaColor.sku == ScmArticuloPiezaColor.pieza_color_sku)
-            .where(PiezaColor.pieza_id == selector_number)
-        )
-        article_filter = ScmArticulo.id.in_(piece_articles)
-    elif selector_kind == "WIP":
-        article_filter = (ScmArticulo.id == selector_number) & (ScmArticulo.clase == "SUBENSAMBLE_WIP")
-    else:
-        article_filter = ScmArticulo.id == selector_number
-    return article_filter
-
-
 def _write_balances(workbook, session, actor_id, article_filter, filters):
     balance = ScmSaldoInventarioKg
     location = ScmUbicacionInventario
@@ -143,12 +115,13 @@ def _write_balances(workbook, session, actor_id, article_filter, filters):
          "class_name": row["class_name"], "article_name": row["article_name"]}
         for row in balance_rows
     ])
+    latest = latest_kg_movement_at(session, [row["balance_id"] for row in balance_rows])
     balance_headers = [
         "Almacén", "Pieza ID", "Pieza", "Moldes registrados", "Color", "Color HEX",
         "Físico (kg)", "Reservado (kg)", "No disponible (kg)", "Libre (kg)",
         "Código pieza", "Clave pieza", "Saldo ID", "Artículo SCM ID", "Código artículo",
         "Nombre artículo", "Clase", "Ubicación código", "Ubicación nombre",
-        "Retirado (kg)", "Atributo proceso", "Versión", "Actualizado",
+        "Retirado (kg)", "Atributo proceso", "Versión", "Actualizado", "Último movimiento",
     ]
     balance_values = []
     for row in balance_rows:
@@ -164,6 +137,7 @@ def _write_balances(workbook, session, actor_id, article_filter, filters):
             row["article_code"], row["article_name"], row["class_name"], row["location_code"],
             row["location_name"], _as_float(row["cantidad_retirada_kg"]), row["atributo_proceso"], row["version"],
             row["updated_at"].isoformat() if row["updated_at"] else None,
+            _lima_iso(latest.get(row["balance_id"])),
         ])
 
     _write_sheet(workbook, "Saldos", balance_headers, balance_values, "SaldosKardex")
@@ -270,7 +244,7 @@ def generate_kg_kardex_xlsx(session, *, actor_id, pieza_id=None, table=None, fil
     if table not in (None, "saldos", "movimientos", "inventario"):
         raise ScmServiceError("INVALID_TABLE", "Selecciona una tabla de piezas y WIP.", status_code=400)
     filters = filters or {}
-    article_filter = _article_selector(pieza_id)
+    article_filter = kg_article_selector(pieza_id)
     workbook = Workbook()
     workbook.remove(workbook.active)
     if table is None or table == "saldos":
