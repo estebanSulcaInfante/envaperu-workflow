@@ -234,6 +234,34 @@ def test_kardex_pieza_drilldown_usa_identidad_maestra_y_ultima_fecha(app, client
     assert {row[sheet_rows[0].index("Pieza ID")] for row in sheet_rows[1:]} == {piece_id}
 
 
+def test_kardex_wip_drilldown_lista_y_exporta_su_movimiento(app, client, scm_config):
+    actor_id, _, wip_id, _ = _catalog_fixture(app)
+    headers = _headers(actor_id)
+    listed = client.get(
+        "/api/scm/v1/inventario/movimientos",
+        headers=headers,
+        query_string={
+            "kardex": "PIEZAS_WIP", "unidad": "KG", "pieza_id": f"WIP:{wip_id}",
+        },
+    )
+    assert listed.status_code == 200
+    payload = listed.get_json()
+    assert payload["page"]["total"] == 1
+    assert payload["items"][0]["articulo_scm_id"] == wip_id
+    assert payload["items"][0]["pieza_id"] is None
+
+    exported = client.get(
+        "/api/scm/v1/inventario/kardex-piezas/exportar",
+        headers=headers,
+        query_string={"tabla": "movimientos", "pieza_id": f"WIP:{wip_id}"},
+    )
+    assert exported.status_code == 200
+    rows = list(load_workbook(BytesIO(exported.data), read_only=False)["Movimientos"].values)
+    assert len(rows) == 2
+    assert rows[1][rows[0].index("Artículo SCM ID")] == wip_id
+    assert rows[1][rows[0].index("Pieza ID")] is None
+
+
 def test_kardex_legacy_pieza_no_promueve_sku_a_pieza_base(app, client, scm_config):
     actor_id, _, _, _ = _catalog_fixture(app)
     from app.models.producto import ColorProduccion, PiezaColor
