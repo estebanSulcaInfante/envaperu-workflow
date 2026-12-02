@@ -210,6 +210,28 @@ def test_named_count_freezes_all_color_variants_and_supports_rooms(app, count_ac
         assert current["pendientes_conteo"] == ["CENTRAL-TAPA-AZUL"]
 
 
+def test_named_count_projects_pending_manga_detail_with_piece_color_and_weight(app, count_actor):
+    """Pending rows need actionable identity data without relying on the code alone."""
+    with app.app_context():
+        opened, status = call(count_actor, "POST", "/sesiones", {
+            "nombre": "Detalle pendiente", "piezas": ["Tapa"],
+            "zona": ZONE, "clave": "named-pending-detail",
+        })
+        assert status == 201
+        state = vista_state_conteo(db.session, count_actor, opened["id"])
+        current = state["sesiones"][0]
+
+        details = current["pendientes_detalle"]
+        assert {item["codigo"] for item in details} == {
+            "CENTRAL-TAPA-VERDE", "CENTRAL-TAPA-AZUL",
+        }
+        blue = next(item for item in details if item["codigo"] == "CENTRAL-TAPA-AZUL")
+        assert blue["pieza"] == "Tapa"
+        assert blue["color"] is None  # fixture has no linked production colour
+        assert blue["color_hex"] is None
+        assert blue["neto_kg"] == "3.000"
+
+
 def test_named_count_delete_is_retriable_and_allows_reading_again(app, count_actor):
     with app.app_context():
         opened, _ = call(count_actor, "POST", "/sesiones", {"nombre": "Tapas", "piezas": ["Tapa"], "zona": ZONE, "clave": "named-delete"})

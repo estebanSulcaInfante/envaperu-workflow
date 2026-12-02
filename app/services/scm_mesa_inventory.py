@@ -1160,6 +1160,71 @@ def _article_color(article):
     return getattr(getattr(variant, "color_produccion_rel", None), "nombre", None)
 
 
+def _article_color_hex(article):
+    subtype = getattr(article, "pieza_color", None) if article else None
+    variant = getattr(subtype, "pieza_color", None) if subtype else None
+    return getattr(getattr(variant, "color_produccion_rel", None), "hex_referencia", None)
+
+
+def _pending_manga_details(session, codes):
+    """Resolve pending identities into the fields needed to locate them.
+
+    Named counts freeze the identity codes at opening time, but the legacy
+    count projection does not materialise a Mesa shadow until a manga is
+    scanned. Resolve the canonical units and their current physical
+    existence in two bounded queries so an unscanned identity still has a
+    useful piece, colour, and weight row. A missing measurement remains
+    ``None`` and is intentionally never represented as zero.
+    """
+    codes = sorted(set(codes or []))
+    if not codes:
+        return []
+    article_load = selectinload(ScmArticulo.pieza_color).selectinload(
+        ScmArticuloPiezaColor.pieza_color
+    ).options(
+        selectinload(PiezaColor.pieza_rel),
+        selectinload(PiezaColor.color_produccion_rel),
+    )
+    units = session.scalars(select(ScmUnidadFisicaKg).options(
+        selectinload(ScmUnidadFisicaKg.articulo).options(article_load),
+    ).where(ScmUnidadFisicaKg.codigo.in_(codes))).all()
+    units_by_code = {row.codigo: row for row in units}
+    unit_ids = [row.id for row in units]
+    existence_by_unit = {}
+    if unit_ids:
+        existence_rows = session.execute(select(
+            ScmExistenciaMangaKg.unidad_fisica_kg_id,
+            ScmExistenciaMangaKg.cantidad_fisica_kg,
+        ).where(ScmExistenciaMangaKg.unidad_fisica_kg_id.in_(unit_ids))).all()
+        existence_by_unit = {row.unidad_fisica_kg_id: row for row in existence_rows}
+    shadows = session.scalars(select(ScmMesaInventarioManga).options(
+        selectinload(ScmMesaInventarioManga.articulo).options(article_load),
+    ).where(ScmMesaInventarioManga.codigo.in_(codes))).all()
+    shadows_by_code = {row.codigo: row for row in shadows}
+
+    details = []
+    for code in codes:
+        unit = units_by_code.get(code)
+        shadow = shadows_by_code.get(code)
+        article = shadow.articulo if shadow is not None else (unit.articulo if unit is not None else None)
+        existence = existence_by_unit.get(unit.id) if unit is not None else None
+        net = (
+            shadow.neto_kg if shadow is not None and shadow.neto_kg is not None
+            else existence.cantidad_fisica_kg if existence is not None else None
+        )
+        if net is None and unit is not None:
+            net = unit.kg_verificados
+        piece_names = _piece_names(article) if article is not None else set()
+        details.append({
+            "codigo": code,
+            "pieza": next(iter(sorted(piece_names)), article.nombre if article is not None else None),
+            "color": _article_color(article),
+            "color_hex": _article_color_hex(article),
+            "neto_kg": _fmt(net),
+        })
+    return details
+
+
 def _reweigh_session(session, actor_id, session_id, *, lock=False):
     """Load an open named count used by the station-2 reweigh workflow."""
     count = _session(session, actor_id, session_id, lock=lock)
@@ -2772,14 +2837,16 @@ def vista_state_conteo(session, actor_id, session_id=None):
                 if not _after(unit.updated_at, item.corte_at or item.created_at)
                 and not _after(unit.recibida_at, item.corte_at or item.created_at)
             }
+            pending_codes = (
+                list((item.cierre_response_json or {}).get("pendientes_conteo", []))
+                if item.estado != "ABIERTA" and item.cierre_response_json
+                else sorted((eligible & expected) - found - missing)
+            )
             projected.update({
                 "nombre": item.nombre, "piezas": _session_pieces(item),
                 "esperadas": sorted(expected), "no_habidas": sorted(missing),
-                "pendientes_conteo": (
-                    list((item.cierre_response_json or {}).get("pendientes_conteo", []))
-                    if item.estado != "ABIERTA" and item.cierre_response_json
-                    else sorted((eligible & expected) - found - missing)
-                ),
+                "pendientes_conteo": pending_codes,
+                "pendientes_detalle": _pending_manga_details(session, pending_codes),
             })
         sessions.append(projected)
     return {"sesiones": sessions}
