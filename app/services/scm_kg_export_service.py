@@ -1,6 +1,6 @@
 """Workbook export for the protected piece/WIP KG subledger."""
 
-from datetime import timezone
+from datetime import datetime, timezone
 from io import BytesIO
 from zoneinfo import ZoneInfo
 
@@ -16,6 +16,7 @@ from app.models.scm_inventory_kg import ScmSaldoInventarioKg
 from app.models.scm_inventory_operations import ScmAlmacen
 from app.services.scm_service_support import ScmServiceError, load_actor
 from app.services.scm_kg_service import (
+    _kg_inventory_metadata,
     _kg_row_metadata,
     _kg_movement_row_metadata,
     kg_article_selector,
@@ -47,6 +48,22 @@ def _lima_iso(value):
     if value.tzinfo is None:
         value = value.replace(tzinfo=timezone.utc)
     return value.astimezone(LIMA).isoformat()
+
+
+def _metadata_lima_iso(value):
+    """Convert an API evidence timestamp to the same civil timezone as movements."""
+    if not value:
+        return None
+    if isinstance(value, str):
+        if len(value) == 10 and value[4] == "-" and value[7] == "-":
+            # ``zona_informada_el`` is a source date, not a count timestamp;
+            # preserve the civil date instead of shifting midnight to Lima.
+            return value
+        try:
+            value = datetime.fromisoformat(value)
+        except ValueError:
+            return value
+    return _lima_iso(value)
 
 
 def _write_sheet(workbook, title, headers, rows, table_name):
@@ -115,6 +132,7 @@ def _write_balances(workbook, session, actor_id, article_filter, filters):
          "class_name": row["class_name"], "article_name": row["article_name"]}
         for row in balance_rows
     ])
+    inventory_metadata = _kg_inventory_metadata(session, [row["balance_id"] for row in balance_rows])
     latest = latest_kg_movement_at(session, [row["balance_id"] for row in balance_rows])
     balance_headers = [
         "Almacén", "Pieza ID", "Pieza", "Moldes registrados", "Color", "Color HEX",
@@ -122,6 +140,9 @@ def _write_balances(workbook, session, actor_id, article_filter, filters):
         "Código pieza", "Clave pieza", "Saldo ID", "Artículo SCM ID", "Código artículo",
         "Nombre artículo", "Clase", "Ubicación código", "Ubicación nombre",
         "Retirado (kg)", "Atributo proceso", "Versión", "Actualizado", "Último movimiento",
+        "Zonas registradas", "Sin zona registrada", "Último inventariado",
+        "Zona informada el (no es fecha de conteo)", "Tipo último inventariado",
+        "Clase evidencia último inventariado", "Estado sesión último inventariado",
     ]
     balance_values = []
     for row in balance_rows:
@@ -138,6 +159,13 @@ def _write_balances(workbook, session, actor_id, article_filter, filters):
             row["location_name"], _as_float(row["cantidad_retirada_kg"]), row["atributo_proceso"], row["version"],
             row["updated_at"].isoformat() if row["updated_at"] else None,
             _lima_iso(latest.get(row["balance_id"])),
+            " · ".join(inventory_metadata.get(row["balance_id"], {}).get("zonas_registradas", [])),
+            inventory_metadata.get(row["balance_id"], {}).get("sin_zona_registrada", False),
+            _metadata_lima_iso((inventory_metadata.get(row["balance_id"], {}).get("ultimo_inventariado") or {}).get("fecha")),
+            (inventory_metadata.get(row["balance_id"], {}).get("ultimo_inventariado") or {}).get("fecha_referencia"),
+            (inventory_metadata.get(row["balance_id"], {}).get("ultimo_inventariado") or {}).get("tipo"),
+            (inventory_metadata.get(row["balance_id"], {}).get("ultimo_inventariado") or {}).get("clase_evidencia"),
+            (inventory_metadata.get(row["balance_id"], {}).get("ultimo_inventariado") or {}).get("estado_sesion"),
         ])
 
     _write_sheet(workbook, "Saldos", balance_headers, balance_values, "SaldosKardex")

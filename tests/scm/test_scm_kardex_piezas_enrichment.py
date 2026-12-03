@@ -769,3 +769,246 @@ def test_kardex_movements_cursor_is_bound_to_date_range_and_legacy_unfiltered_su
         headers=headers,
         query_string={"unidad": "KG", "kardex": "PIEZAS_WIP", "limite": 1, "cursor": legacy_next},
     ).status_code == 200
+
+
+def _inventory_evidence_fixture(app):
+    from app.models.scm_auditoria import ScmOperacion
+    from app.models.scm_inventory_kg import ScmExistenciaMangaKg, ScmMovimientoInventarioKg, ScmSaldoInventarioKg
+    from app.models.scm_inventario_inicial import ScmInventarioInicialManga
+    from app.models.scm_mesa_inventory import (
+        ScmMesaInventarioCampana,
+        ScmMesaInventarioLectura,
+        ScmMesaInventarioManga,
+        ScmMesaInventarioRepesaje,
+        ScmMesaInventarioSesion,
+    )
+    from app.models.scm_ot import ScmManga
+
+    actor_id, article_id, wip_id, balance_ids = _catalog_fixture(app)
+    with app.app_context():
+        balance = db.session.get(ScmSaldoInventarioKg, balance_ids[0])
+        movement = ScmMovimientoInventarioKg.query.filter_by(saldo_id=balance.id).one()
+
+        def existence(code):
+            operation = ScmOperacion(
+                operation_id=uuid4(), endpoint=f"test/{code}", actor_id=actor_id,
+                request_sha256="1" * 64, estado_http=201, response_json={},
+            )
+            db.session.add(operation)
+            db.session.flush()
+            income_id = movement.id
+            if code != "known":
+                movement_row = ScmMovimientoInventarioKg(
+                    saldo_id=balance.id, tipo="INGRESO_PRODUCCION", cantidad_delta_kg=1,
+                    saldo_fisico_resultante_kg=4, motivo="Muestra", actor_id=actor_id,
+                    operation_id=operation.operation_id, projection_sha256="1" * 64,
+                    peso_neto_snapshot_kg=1,
+                    pesada_at_snapshot=datetime(2026, 12, 1, tzinfo=timezone.utc),
+                )
+                db.session.add(movement_row)
+                db.session.flush()
+                income_id = movement_row.id
+            value = ScmExistenciaMangaKg(
+                manga_id=None, articulo_scm_id=article_id, saldo_id=balance.id,
+                ubicacion_id=balance.ubicacion_id, movimiento_ingreso_id=income_id,
+                operation_id=operation.operation_id, resuelta_por="TEST",
+                estado_logistico="DISPONIBLE_PRODUCCION", estado_calidad="SIN_CONTROL",
+                cantidad_fisica_kg=1, peso_neto_snapshot_kg=1,
+                projection_sha256="1" * 64,
+                pesada_at_snapshot=datetime(2026, 12, 1, tzinfo=timezone.utc),
+                recibida_por_id=actor_id,
+                recibida_at=datetime(2026, 12, 1, tzinfo=timezone.utc),
+            )
+            db.session.add(value)
+            db.session.flush()
+            return value
+
+        known_existence = existence("known")
+        unknown_existence = existence("unknown")
+        # Deliberately leave one current identity without a materialized
+        # shadow: its KG is covered by the saldo but its room is unproven.
+        existence("untracked")
+        known = ScmMesaInventarioManga(
+            codigo="MANGA-ZONA", kardex_existence_id=known_existence.id,
+            articulo_id=article_id, zona_hallazgo="Z-ALMACEN-PIEZAS",
+        )
+        unknown = ScmMesaInventarioManga(
+            codigo="MANGA-SIN-ZONA", kardex_existence_id=unknown_existence.id,
+            articulo_id=article_id,
+        )
+        db.session.add_all([known, unknown])
+        db.session.flush()
+        preload_manga = ScmManga(
+            public_id=uuid4(), codigo="MANGA-PRECARGA", ot_id=9001,
+            plan_linea_id=9001, lote_articulo_id=9001, secuencia_ot=1,
+            estado="RECIBIDA", cantidad_planificada_un=10,
+            cantidad_asignada_un=10, cantidad_confirmada_un=10,
+            cantidad_contenida_un=10, maquinista_previsto_id=actor_id,
+            articulo_codigo_snapshot=f"PC-{article_id}",
+            articulo_nombre_snapshot="Pieza precarga de prueba",
+            regla_revision_id_snapshot=9001, regla_hash_snapshot="a" * 64,
+            tipo_contenedor_codigo_snapshot="MANGA",
+            tipo_contenedor_nombre_snapshot="Manga", peso_unitario_snapshot_g=10,
+            tara_nominal_g_snapshot=100, tolerancia_tara_g_snapshot=5,
+            peso_bruto_max_kg_snapshot=20, created_by_id=actor_id,
+        )
+        db.session.add(preload_manga)
+        db.session.flush()
+        unknown_existence.manga_id = preload_manga.id
+        db.session.add(ScmInventarioInicialManga(
+            manga_id=preload_manga.id, zona_codigo="Z-CUARTO-BALDES-3P",
+            fuente_tipo="PRECARGA_HISTORICA", evidencia_json={"zona_informada_el": "2026-12-01"},
+        ))
+
+        closed_campaign = ScmMesaInventarioCampana(codigo="CAMP-CERRADA", creado_por_id=actor_id)
+        open_campaign = ScmMesaInventarioCampana(codigo="CAMP-ABIERTA", creado_por_id=actor_id)
+        db.session.add_all([closed_campaign, open_campaign])
+        db.session.flush()
+        closed = ScmMesaInventarioSesion(
+            campana_id=closed_campaign.id, zona_id="Z-ALMACEN-PIEZAS", estado="CERRADA",
+            clave="SESION-CERRADA", creado_por_id=actor_id,
+        )
+        opened = ScmMesaInventarioSesion(
+            campana_id=open_campaign.id, zona_id="Z-ALMACEN-PIEZAS", estado="ABIERTA",
+            clave="SESION-ABIERTA", creado_por_id=actor_id,
+        )
+        db.session.add_all([closed, opened])
+        db.session.flush()
+        db.session.add_all([
+            ScmMesaInventarioLectura(
+                sesion_id=closed.id, manga_id=known.id, zona_lectura="Z-ALMACEN-PIEZAS",
+                actor_id=actor_id, created_at=datetime(2026, 12, 1, 10, tzinfo=timezone.utc),
+            ),
+            ScmMesaInventarioLectura(
+                sesion_id=opened.id, manga_id=unknown.id, zona_lectura=None,
+                actor_id=actor_id, created_at=datetime(2026, 12, 2, 2, tzinfo=timezone.utc),
+            ),
+            ScmMesaInventarioRepesaje(
+                sesion_id=closed.id, manga_id=known.id, zona_hallazgo="Z-CUARTO-BALDES-3P",
+                bruto_kg=2, tara_kg=1, neto_kg=1, neto_anterior_kg=1,
+                lectura_id="ANULADO-LECTURA", station_id="TEST", clave="REPESAJE-ANULADO",
+                estado="ANULADO", actor_id=actor_id,
+                created_at=datetime(2026, 12, 3, 10, tzinfo=timezone.utc),
+            ),
+        ])
+        db.session.commit()
+    return actor_id, article_id, wip_id, balance_ids[0]
+
+
+def test_stock_explorer_expone_zonas_y_ultimo_inventariado_sin_anulados(app, client, scm_config):
+    actor_id, article_id, wip_id, balance_id = _inventory_evidence_fixture(app)
+    response = client.get(
+        "/api/scm/v1/inventario/explorador",
+        headers=_headers(actor_id),
+        query_string={"kardex": "PIEZAS_WIP", "unidad": "KG", "limite": 25},
+    )
+    assert response.status_code == 200
+    row = next(item for item in response.get_json()["items"] if item["id"] == str(balance_id))
+    wip_row = next(item for item in response.get_json()["items"] if item["articulo_scm_id"] == wip_id)
+    assert wip_row["zonas_registradas"] == []
+    assert wip_row["sin_zona_registrada"] is True
+    assert row["zonas_registradas"] == ["Almacén general de piezas – 1.er piso"]
+    assert row["sin_zona_registrada"] is True
+    assert row["ultimo_inventariado"]["fecha"].startswith("2026-12-02T02:00:00")
+    assert row["ultimo_inventariado"]["procedencia"] == "CONTEO_C66"
+    assert row["ultimo_inventariado"]["clase_evidencia"] == "LECTURA_HABITACION"
+    assert row["ultimo_inventariado"]["estado"] == "ABIERTA"
+
+    exported = client.get(
+        "/api/scm/v1/inventario/kardex-piezas/exportar",
+        headers=_headers(actor_id),
+        query_string={"tabla": "saldos", "pieza_id": f"ARTICULO:{article_id}"},
+    )
+    assert exported.status_code == 200
+    workbook = load_workbook(BytesIO(exported.data), read_only=True, data_only=True)
+    sheet = workbook["Saldos"]
+    rows = list(sheet.iter_rows(values_only=True))
+    headers = list(rows[0])
+    assert "Zonas registradas" in headers
+    assert "Sin zona registrada" in headers
+    assert "Último inventariado" in headers
+    exported_row = dict(zip(headers, rows[1]))
+    assert exported_row["Zonas registradas"] == "Almacén general de piezas – 1.er piso"
+    assert exported_row["Sin zona registrada"] is True
+    assert exported_row["Último inventariado"] == "2026-12-01T21:00:00-05:00"
+    assert any(str(header).startswith("Zona informada el") for header in headers)
+    assert exported_row["Tipo último inventariado"] == "CONTEO_C66"
+    assert exported_row["Clase evidencia último inventariado"] == "LECTURA_HABITACION"
+    assert exported_row["Estado sesión último inventariado"] == "ABIERTA"
+
+    from app.models.scm_mesa_inventory import (
+        ScmMesaInventarioLectura, ScmMesaInventarioManga, ScmMesaInventarioNoHabida,
+        ScmMesaInventarioSesion,
+    )
+    with app.app_context():
+        unknown = ScmMesaInventarioManga.query.filter_by(codigo="MANGA-SIN-ZONA").one()
+        unknown_id = unknown.id
+        reading = ScmMesaInventarioLectura.query.filter_by(manga_id=unknown.id).one()
+        reading.created_at = datetime(2026, 11, 30, 2, tzinfo=timezone.utc)
+        db.session.commit()
+    historical_scan = client.get(
+        "/api/scm/v1/inventario/explorador",
+        headers=_headers(actor_id),
+        query_string={"kardex": "PIEZAS_WIP", "unidad": "KG", "limite": 25},
+    )
+    historical_row = next(item for item in historical_scan.get_json()["items"] if item["id"] == str(balance_id))
+    assert historical_row["zonas_registradas"] == [
+        "Almacén general de piezas – 1.er piso", "Cuarto de baldes – 3.er piso",
+    ]
+    with app.app_context():
+        reading = ScmMesaInventarioLectura.query.filter_by(manga_id=unknown_id).one()
+        reading.created_at = datetime(2026, 12, 2, 2, tzinfo=timezone.utc)
+        db.session.commit()
+    with app.app_context():
+        unknown = ScmMesaInventarioManga.query.filter_by(codigo="MANGA-SIN-ZONA").one()
+        opened = ScmMesaInventarioSesion.query.filter_by(clave="SESION-ABIERTA").one()
+        db.session.add(ScmMesaInventarioNoHabida(
+            sesion_id=opened.id, manga_id=unknown.id, actor_id=actor_id,
+            created_at=datetime(2026, 12, 3, 2, tzinfo=timezone.utc),
+        ))
+        db.session.commit()
+    refreshed = client.get(
+        "/api/scm/v1/inventario/explorador",
+        headers=_headers(actor_id),
+        query_string={"kardex": "PIEZAS_WIP", "unidad": "KG", "limite": 25},
+    )
+    refreshed_row = next(item for item in refreshed.get_json()["items"] if item["id"] == str(balance_id))
+    assert refreshed_row["zonas_registradas"] == ["Almacén general de piezas – 1.er piso"]
+    assert refreshed_row["ultimo_inventariado"]["clase_evidencia"] == "NO_HABIDA"
+
+
+def test_stock_explorer_no_colisiona_unidades_sin_existencia_por_none(app, client, scm_config):
+    actor_id, article_id, wip_id, balance_ids = _catalog_fixture(app)
+    from app.models.scm_inventory_kg import ScmSaldoInventarioKg, ScmUnidadFisicaKg
+    from app.models.scm_mesa_inventory import ScmMesaInventarioManga
+
+    with app.app_context():
+        for index, (article, balance_id, zone, kg) in enumerate((
+            (article_id, balance_ids[0], "Z-ALMACEN-PIEZAS", 3),
+            (wip_id, balance_ids[1], "Z-CUARTO-BALDES-3P", 4),
+        ), 1):
+            balance = db.session.get(ScmSaldoInventarioKg, balance_id)
+            unit = ScmUnidadFisicaKg(
+                public_id=uuid4(), codigo=f"UNIT-NO-EXIST-{index}", articulo_scm_id=article,
+                estado="ACTIVA", estado_logistico="RECIBIDA_ALMACEN", estado_calidad="SIN_CONTROL",
+                saldo_id=balance.id, ubicacion_id=balance.ubicacion_id, kg_verificados=kg,
+            )
+            db.session.add(unit)
+            db.session.flush()
+            db.session.add(ScmMesaInventarioManga(
+                codigo=f"MANGA-UNIT-ONLY-{index}", unidad_fisica_id=unit.id,
+                articulo_id=article, zona_hallazgo=zone, estado="DISPONIBLE", neto_kg=kg,
+            ))
+        db.session.commit()
+
+    response = client.get(
+        "/api/scm/v1/inventario/explorador",
+        headers=_headers(actor_id),
+        query_string={"kardex": "PIEZAS_WIP", "unidad": "KG", "limite": 25},
+    )
+    assert response.status_code == 200
+    rows = {item["articulo_scm_id"]: item for item in response.get_json()["items"]}
+    assert rows[article_id]["zonas_registradas"] == ["Almacén general de piezas – 1.er piso"]
+    assert rows[article_id]["sin_zona_registrada"] is False
+    assert rows[wip_id]["zonas_registradas"] == ["Cuarto de baldes – 3.er piso"]
+    assert rows[wip_id]["sin_zona_registrada"] is False

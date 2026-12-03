@@ -26,6 +26,16 @@ from app.models.scm_inventory_kg import (
     ScmSaldoInventarioKg,
     ScmUnidadFisicaKg,
 )
+from app.models.scm_inventario_inicial import ScmInventarioInicialManga
+from app.models.scm_mesa_inventory import (
+    ScmMesaInventarioLectura,
+    ScmMesaInventarioManga,
+    ScmMesaInventarioNoHabida,
+    ScmMesaInventarioPesaje,
+    ScmMesaInventarioRepesaje,
+    ScmMesaInventarioRevisionSolicitud,
+    ScmMesaInventarioSesion,
+)
 from app.models.molde import Molde, MoldePieza, Pieza
 from app.models.producto import ColorBase, ColorProduccion, FamiliaColor, PiezaColor
 from app.models.scm_articulos import ScmArticuloPiezaColor
@@ -579,6 +589,408 @@ def _kg_row_metadata(session, rows):
     return output
 
 
+def _kg_inventory_metadata(session, balance_ids):
+    """Bulk-resolve current physical-inventory evidence for balance rows.
+
+    The stock ledger remains authoritative.  This read model only follows
+    stable existence/unit and inventory-evidence foreign keys for the balances
+    already visible to the caller; it never guesses a room from article text.
+    """
+    from app.services.scm_mesa_zones import ZONE_NAMES
+
+    balance_ids = {value for value in balance_ids if value is not None}
+    if not balance_ids:
+        return {}
+    current_states = {"EN_PRODUCCION", "DISPONIBLE_PRODUCCION", "RECIBIDA_ALMACEN"}
+    outgoing_states = {"RETIRADA_ARMADO", "RETIRADA_CLIENTE_MN31", "REVERSADA"}
+    current = session.execute(
+        select(
+            ScmExistenciaMangaKg.id,
+            ScmExistenciaMangaKg.saldo_id,
+            ScmExistenciaMangaKg.manga_id,
+            ScmExistenciaMangaKg.unidad_fisica_kg_id,
+            ScmExistenciaMangaKg.cantidad_fisica_kg,
+        )
+        .select_from(ScmExistenciaMangaKg)
+        .join(ScmSaldoInventarioKg, ScmSaldoInventarioKg.id == ScmExistenciaMangaKg.saldo_id)
+        .where(
+            ScmExistenciaMangaKg.saldo_id.in_(balance_ids),
+            ScmExistenciaMangaKg.ubicacion_id == ScmSaldoInventarioKg.ubicacion_id,
+            ScmExistenciaMangaKg.articulo_scm_id == ScmSaldoInventarioKg.articulo_scm_id,
+            ScmExistenciaMangaKg.estado_logistico.in_(current_states),
+            ScmExistenciaMangaKg.cantidad_fisica_kg > 0,
+        )
+    ).all()
+    evidence_rows = session.execute(
+        select(
+            ScmExistenciaMangaKg.id,
+            ScmExistenciaMangaKg.saldo_id,
+            ScmExistenciaMangaKg.manga_id,
+            ScmExistenciaMangaKg.unidad_fisica_kg_id,
+        )
+        .select_from(ScmExistenciaMangaKg)
+        .join(ScmSaldoInventarioKg, ScmSaldoInventarioKg.id == ScmExistenciaMangaKg.saldo_id)
+        .where(
+            ScmExistenciaMangaKg.saldo_id.in_(balance_ids),
+            ScmExistenciaMangaKg.ubicacion_id == ScmSaldoInventarioKg.ubicacion_id,
+            ScmExistenciaMangaKg.articulo_scm_id == ScmSaldoInventarioKg.articulo_scm_id,
+        )
+    ).all()
+    unit_ids = {row.unidad_fisica_kg_id for row in current if row.unidad_fisica_kg_id is not None}
+    units = {
+        row.id: row for row in session.scalars(
+            select(ScmUnidadFisicaKg).where(ScmUnidadFisicaKg.id.in_(unit_ids))
+        )
+    } if unit_ids else {}
+    orphan_units = session.scalars(
+        select(ScmUnidadFisicaKg).where(ScmUnidadFisicaKg.saldo_id.in_(balance_ids))
+    ).all()
+    for unit in orphan_units:
+        units.setdefault(unit.id, unit)
+    balance_attrs = session.execute(
+        select(ScmSaldoInventarioKg.id, ScmSaldoInventarioKg.ubicacion_id, ScmSaldoInventarioKg.articulo_scm_id)
+        .where(ScmSaldoInventarioKg.id.in_(balance_ids))
+    ).all()
+    balance_location_by_id = {row.id: row.ubicacion_id for row in balance_attrs}
+    balance_article_by_id = {row.id: row.articulo_scm_id for row in balance_attrs}
+    valid_unit_rows = [
+        unit for unit in units.values()
+        if unit.estado == "ACTIVA"
+        and unit.estado_logistico not in outgoing_states
+        and unit.saldo_id in balance_ids
+        and unit.ubicacion_id == balance_location_by_id.get(unit.saldo_id)
+        and unit.articulo_scm_id == balance_article_by_id.get(unit.saldo_id)
+    ]
+    live_unit_saldos = {unit.id: unit.saldo_id for unit in valid_unit_rows}
+    valid_current = [
+        row for row in current
+        if row.unidad_fisica_kg_id is None or live_unit_saldos.get(row.unidad_fisica_kg_id) == row.saldo_id
+    ]
+    by_existence = {row.id: row.saldo_id for row in valid_current}
+    by_unit = {row.unidad_fisica_kg_id: row.saldo_id for row in valid_current if row.unidad_fisica_kg_id is not None}
+    evidence_by_existence = {row.id: row.saldo_id for row in evidence_rows}
+    evidence_by_unit = {row.unidad_fisica_kg_id: row.saldo_id for row in evidence_rows if row.unidad_fisica_kg_id is not None}
+    for unit in valid_unit_rows:
+        by_unit.setdefault(unit.id, unit.saldo_id)
+    by_shadow = {}
+    result = {
+        balance_id: {
+            "zonas_registradas": [],
+            "sin_zona_registrada": False,
+            "ultimo_inventariado": None,
+            "_latest_sort": None,
+        }
+        for balance_id in balance_ids
+    }
+    physical_by_balance = dict(session.execute(
+        select(ScmSaldoInventarioKg.id, ScmSaldoInventarioKg.cantidad_fisica_kg)
+        .where(ScmSaldoInventarioKg.id.in_(balance_ids))
+    ).all())
+    covered_by_balance = {}
+    identity_records = []
+    unit_ids_by_existence = {}
+    for unit in valid_unit_rows:
+        parent = unit.existencia_manga_kg_id
+        if parent is not None and by_existence.get(parent) == unit.saldo_id:
+            unit_ids_by_existence.setdefault(parent, set()).add(unit.id)
+    matched_units = set()
+    for row in valid_current:
+        linked_units = unit_ids_by_existence.get(row.id, set())
+        if row.unidad_fisica_kg_id is not None:
+            linked_units.add(row.unidad_fisica_kg_id)
+        identity_records.append((row.saldo_id, row.manga_id, row.id, linked_units))
+        matched_units.update(linked_units)
+        covered_by_balance[row.saldo_id] = covered_by_balance.get(row.saldo_id, Decimal("0")) + Decimal(row.cantidad_fisica_kg or 0)
+    for unit in valid_unit_rows:
+        if unit.id in matched_units:
+            continue
+        identity_records.append((unit.saldo_id, None, None, {unit.id}))
+        weight = unit.kg_verificados if unit.kg_verificados is not None else unit.kg_entregado
+        covered_by_balance[unit.saldo_id] = covered_by_balance.get(unit.saldo_id, Decimal("0")) + Decimal(weight or 0)
+    for balance_id, physical in physical_by_balance.items():
+        if Decimal(physical or 0) > covered_by_balance.get(balance_id, Decimal("0")):
+            result[balance_id]["sin_zona_registrada"] = True
+
+    def zone_name(code):
+        code = str(code or "").strip()
+        return ZONE_NAMES.get(code, code) if code else None
+
+    def state_label(session_state, revision_state=None):
+        if revision_state == "APROBADA":
+            return "APROBADA"
+        if revision_state == "SOLICITADA":
+            return "EN_REVISION"
+        return "ABIERTA" if session_state == "ABIERTA" else "CERRADA"
+
+    def add_zone(balance_id, code):
+        name = zone_name(code)
+        if name:
+            result[balance_id]["zonas_registradas"].append(name)
+        else:
+            result[balance_id]["sin_zona_registrada"] = True
+
+    def add_latest(balance_id, *, event_at, tipo, clase_evidencia, estado_sesion=None, fecha_referencia=None):
+        candidate_sort = event_at
+        previous_sort = result[balance_id]["_latest_sort"]
+        if candidate_sort is None and previous_sort is not None:
+            return
+        if candidate_sort is not None and previous_sort is not None and candidate_sort <= previous_sort:
+            return
+        result[balance_id]["_latest_sort"] = candidate_sort
+        result[balance_id]["ultimo_inventariado"] = {
+            "tipo": tipo,
+            "fecha": _iso(event_at) if event_at is not None else None,
+            "fecha_referencia": fecha_referencia,
+            "procedencia": tipo,
+            "clase_evidencia": clase_evidencia,
+            "estado": estado_sesion,
+            "estado_sesion": estado_sesion,
+        }
+
+    existence_keys = set(by_existence) | set(evidence_by_existence)
+    unit_keys = set(by_unit) | set(evidence_by_unit)
+    shadow_filter = or_(
+        ScmMesaInventarioManga.kardex_existence_id.in_(existence_keys),
+        ScmMesaInventarioManga.unidad_fisica_id.in_(unit_keys),
+    ) if existence_keys or unit_keys else false()
+    shadows = session.execute(
+        select(
+            ScmMesaInventarioManga.id,
+            ScmMesaInventarioManga.kardex_existence_id,
+            ScmMesaInventarioManga.unidad_fisica_id,
+            ScmMesaInventarioManga.zona_hallazgo,
+            ScmMesaInventarioManga.estado,
+            ScmMesaInventarioManga.articulo_id,
+            ScmMesaInventarioManga.created_at,
+        ).where(shadow_filter)
+    ).all()
+    shadow_ids = set()
+    base_zones = {}
+    base_created_at = {}
+    shadow_states = {}
+    shadows_by_existence = {}
+    shadows_by_unit = {}
+    latest_events = {}
+    for shadow in shadows:
+        balance_id = (
+            by_existence.get(shadow.kardex_existence_id)
+            or by_unit.get(shadow.unidad_fisica_id)
+            or evidence_by_existence.get(shadow.kardex_existence_id)
+            or evidence_by_unit.get(shadow.unidad_fisica_id)
+        )
+        if balance_id is None:
+            continue
+        if shadow.articulo_id != balance_article_by_id.get(balance_id):
+            continue
+        shadow_ids.add(shadow.id)
+        by_shadow[shadow.id] = balance_id
+        base_zones[shadow.id] = shadow.zona_hallazgo
+        base_created_at[shadow.id] = shadow.created_at
+        shadow_states[shadow.id] = shadow.estado
+        if shadow.kardex_existence_id is not None:
+            shadows_by_existence.setdefault(shadow.kardex_existence_id, []).append(shadow.id)
+        if shadow.unidad_fisica_id is not None:
+            shadows_by_unit.setdefault(shadow.unidad_fisica_id, []).append(shadow.id)
+
+    if shadow_ids:
+        reading_rows = session.execute(
+            select(
+                ScmMesaInventarioLectura.manga_id,
+                ScmMesaInventarioLectura.zona_lectura,
+                ScmMesaInventarioLectura.created_at,
+                ScmMesaInventarioSesion.estado.label("session_state"),
+                ScmMesaInventarioRevisionSolicitud.estado.label("revision_state"),
+            )
+            .select_from(ScmMesaInventarioLectura)
+            .join(ScmMesaInventarioSesion, ScmMesaInventarioSesion.id == ScmMesaInventarioLectura.sesion_id)
+            .outerjoin(ScmMesaInventarioRevisionSolicitud, ScmMesaInventarioRevisionSolicitud.sesion_id == ScmMesaInventarioSesion.id)
+            .where(ScmMesaInventarioLectura.manga_id.in_(shadow_ids))
+            .order_by(ScmMesaInventarioLectura.created_at.desc(), ScmMesaInventarioLectura.id.desc())
+        ).all()
+        for row in reading_rows:
+            latest_events.setdefault(row.manga_id, {
+                "at": row.created_at,
+                "zone": row.zona_lectura,
+                "tipo": "CONTEO_C66",
+                "clase": "LECTURA_HABITACION",
+                "estado": state_label(row.session_state, row.revision_state),
+            })
+        reweigh_rows = session.execute(
+            select(
+                ScmMesaInventarioRepesaje.manga_id,
+                ScmMesaInventarioRepesaje.zona_hallazgo,
+                ScmMesaInventarioRepesaje.created_at,
+                ScmMesaInventarioRepesaje.estado.label("reweigh_state"),
+                ScmMesaInventarioSesion.estado.label("session_state"),
+                ScmMesaInventarioRevisionSolicitud.estado.label("revision_state"),
+            )
+            .select_from(ScmMesaInventarioRepesaje)
+            .join(ScmMesaInventarioSesion, ScmMesaInventarioSesion.id == ScmMesaInventarioRepesaje.sesion_id)
+            .outerjoin(ScmMesaInventarioRevisionSolicitud, ScmMesaInventarioRevisionSolicitud.sesion_id == ScmMesaInventarioSesion.id)
+            .where(
+                ScmMesaInventarioRepesaje.manga_id.in_(shadow_ids),
+                ScmMesaInventarioRepesaje.estado != "ANULADO",
+            )
+            .order_by(ScmMesaInventarioRepesaje.created_at.desc(), ScmMesaInventarioRepesaje.id.desc())
+        ).all()
+        for row in reweigh_rows:
+            previous = latest_events.get(row.manga_id)
+            if previous is None or row.created_at > previous["at"]:
+                latest_events[row.manga_id] = {
+                    "at": row.created_at,
+                    "zone": row.zona_hallazgo,
+                    "tipo": "REPESAJE_INVENTARIO",
+                    "clase": "REPESAJE",
+                    "estado": state_label(row.session_state, row.revision_state),
+                }
+        no_habida_rows = session.execute(
+            select(
+                ScmMesaInventarioNoHabida.manga_id,
+                ScmMesaInventarioNoHabida.created_at,
+                ScmMesaInventarioSesion.estado.label("session_state"),
+                ScmMesaInventarioRevisionSolicitud.estado.label("revision_state"),
+            )
+            .select_from(ScmMesaInventarioNoHabida)
+            .join(ScmMesaInventarioSesion, ScmMesaInventarioSesion.id == ScmMesaInventarioNoHabida.sesion_id)
+            .outerjoin(ScmMesaInventarioRevisionSolicitud, ScmMesaInventarioRevisionSolicitud.sesion_id == ScmMesaInventarioNoHabida.sesion_id)
+            .where(ScmMesaInventarioNoHabida.manga_id.in_(shadow_ids))
+            .order_by(ScmMesaInventarioNoHabida.created_at.desc(), ScmMesaInventarioNoHabida.id.desc())
+        ).all()
+        for row in no_habida_rows:
+            previous = latest_events.get(row.manga_id)
+            if previous is None or row.created_at > previous["at"]:
+                latest_events[row.manga_id] = {
+                    "at": row.created_at,
+                    "zone": None,
+                    "tipo": "CONTEO_C66",
+                    "clase": "NO_HABIDA",
+                    "estado": state_label(row.session_state, row.revision_state),
+                }
+        weighing_rows = session.execute(
+            select(
+                ScmMesaInventarioPesaje.manga_id,
+                ScmMesaInventarioPesaje.created_at,
+            )
+            .where(ScmMesaInventarioPesaje.manga_id.in_(shadow_ids))
+            .order_by(ScmMesaInventarioPesaje.created_at.desc(), ScmMesaInventarioPesaje.id.desc())
+        ).all()
+        for row in weighing_rows:
+            previous = latest_events.get(row.manga_id)
+            if previous is None or row.created_at > previous["at"]:
+                latest_events[row.manga_id] = {
+                    "at": row.created_at,
+                    # Mesa pesaje has no room field; keep the materialized
+                    # shadow room if it is still current.
+                    "zone": base_zones.get(row.manga_id),
+                    "tipo": "PESAJE_INVENTARIO",
+                    "clase": "PESAJE_MESA",
+                    "estado": None,
+                }
+
+    for shadow_id in shadow_ids:
+        balance_id = by_shadow[shadow_id]
+        event = latest_events.get(shadow_id)
+        if event is not None:
+            add_latest(
+                balance_id, event_at=event["at"], tipo=event["tipo"],
+                clase_evidencia=event["clase"], estado_sesion=event["estado"],
+            )
+
+    production_manga_ids = {manga_id for _, manga_id, _, _ in identity_records if manga_id is not None}
+    preload_by_manga = {}
+    if production_manga_ids:
+        preload_rows = session.execute(
+            select(
+                ScmInventarioInicialManga.manga_id,
+                ScmInventarioInicialManga.zona_codigo,
+                ScmInventarioInicialManga.fuente_tipo,
+                ScmInventarioInicialManga.evidencia_json,
+            ).where(ScmInventarioInicialManga.manga_id.in_(production_manga_ids))
+        ).all()
+        for row in preload_rows:
+            preload_by_manga[row.manga_id] = row
+
+    def local_date(value):
+        if value is None:
+            return None
+        if isinstance(value, str):
+            try:
+                return datetime.fromisoformat(value).date()
+            except ValueError:
+                return None
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+        return value.astimezone(LIMA).date()
+
+    def preload_date(row):
+        evidence = row.evidencia_json if isinstance(row.evidencia_json, dict) else {}
+        value = evidence.get("zona_informada_el")
+        try:
+            return datetime.strptime(str(value), "%Y-%m-%d").date() if value else None
+        except ValueError:
+            return None
+
+    # A physical existence is not fully attributable merely because its KG is
+    # included in the saldo.  Every current identity needs either a current
+    # shadow/event zone or a stable historical preload zone.
+    for saldo_id, manga_id, existence_id, linked_units in identity_records:
+        preload = preload_by_manga.get(manga_id)
+        reference_day = preload_date(preload) if preload is not None else None
+        identity_shadows = set(shadows_by_existence.get(existence_id, ()))
+        for unit_id in linked_units:
+            identity_shadows.update(shadows_by_unit.get(unit_id, ()))
+        identity_shadows = {shadow for shadow in identity_shadows if by_shadow[shadow] == saldo_id}
+        covered = False
+        had_real_event = False
+        for shadow_id in identity_shadows:
+            event = latest_events.get(shadow_id)
+            zone = None
+            if event is not None:
+                had_real_event = True
+                event_day = local_date(event["at"])
+                # The historical zone is authoritative only when the real
+                # observation is older than the date Planta reported it.
+                zone = (
+                    preload.zona_codigo
+                    if preload is not None and preload.zona_codigo and reference_day and event_day and event_day < reference_day
+                    else event.get("zone")
+                )
+            else:
+                base_zone = base_zones.get(shadow_id)
+                base_day = local_date(base_created_at.get(shadow_id))
+                zone = (
+                    preload.zona_codigo
+                    if preload is not None and preload.zona_codigo and reference_day and base_day and base_day < reference_day
+                    else base_zone
+                )
+                if not zone and preload is not None:
+                    zone = preload.zona_codigo
+            if shadow_states.get(shadow_id) in {"BAJA_COMPROBADA", "BAJA_NO_RECUPERABLE"}:
+                zone = None
+            if zone:
+                add_zone(saldo_id, zone)
+                covered = True
+        if not identity_shadows and preload is not None and preload.zona_codigo:
+            add_zone(saldo_id, preload.zona_codigo)
+            covered = True
+        if preload is not None and not had_real_event:
+            evidence = preload.evidencia_json if isinstance(preload.evidencia_json, dict) else {}
+            add_latest(
+                saldo_id, event_at=None, tipo="PRECARGA_HISTORICA",
+                clase_evidencia=preload.fuente_tipo or "PRECARGA_HISTORICA",
+                fecha_referencia=evidence.get("zona_informada_el"),
+            )
+        if not covered:
+            result[saldo_id]["sin_zona_registrada"] = True
+
+    output = {}
+    for balance_id, value in result.items():
+        value["zonas_registradas"] = sorted(set(value["zonas_registradas"]))
+        value.pop("_latest_sort", None)
+        output[balance_id] = value
+    return output
+
+
 def _scope_filter(scope, article_column):
     if not scope["configured"] or scope["transversal"]:
         return None
@@ -886,6 +1298,14 @@ def explore_kg_balances(session, *, actor_id, query=None, location=None, warehou
     ).one()
     total, physical, reserved, unavailable, available = aggregate
     visible = rows[:safe_limit]
+    inventory_metadata = _kg_inventory_metadata(session, [row["id"] for row in visible])
+    inventory_locations = [code for code, in session.execute(
+        select(ScmUbicacionInventario.codigo)
+        .select_from(base_from)
+        .where(*conditions)
+        .distinct()
+        .order_by(ScmUbicacionInventario.codigo)
+    )]
     row_metadata = _kg_row_metadata(session, [
         {
             "row_key": row["id"],
@@ -913,6 +1333,7 @@ def explore_kg_balances(session, *, actor_id, query=None, location=None, warehou
         "ultimo_movimiento_at": _iso(latest[row["id"]]) if latest.get(row["id"]) else None,
         "unidad": "KG", "unidad_inventario": "KG", "version": row["version"],
         "updated_at": row["updated_at"].isoformat() if row["updated_at"] else None,
+         **inventory_metadata.get(row["id"], {"zonas_registradas": [], "sin_zona_registrada": False, "ultimo_inventariado": None}),
         **row_metadata.get(row["id"], {}),
     } for row in visible]
     next_cursor = None
@@ -935,6 +1356,7 @@ def explore_kg_balances(session, *, actor_id, query=None, location=None, warehou
             "no_disponible_kg": _kg_total_text(unavailable),
             "libre_kg": _kg_total_text(available),
         },
+        "ubicaciones_kardex": inventory_locations,
         "filters": {"kardex": "PIEZAS_WIP", "unidad": "KG", "q": str(query or "").strip(),
                     "pieza_id": ",".join(kg_piece_selector_keys(pieza_id)) or None,
                     "ubicacion": str(location or "").strip().upper() or None,
