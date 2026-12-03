@@ -36,6 +36,7 @@ from app.models.scm_ot import (
 )
 from app.services.scm_service_support import ScmServiceError, load_actor
 from app.services.scm_mesa_zones import ZONE_NAMES
+from app.services.scm_kg_service import _movement_date_bounds
 from app.services.scm_warehouse_scope_service import allowed_location_ids, warehouse_scope
 
 
@@ -556,7 +557,10 @@ def _source_queries(session, *, manga_code, manga_codes, locations_by_class, war
     return result
 
 
-def list_inventory_weighings(session, *, actor_id, manga=None, page=1, limit=25):
+def list_inventory_weighings(
+    session, *, actor_id, manga=None, page=1, limit=25,
+    fecha_desde=None, fecha_hasta=None,
+):
     """Return real measurements in stable reverse chronological order."""
     try:
         page = int(page or 1)
@@ -569,6 +573,7 @@ def list_inventory_weighings(session, *, actor_id, manga=None, page=1, limit=25)
         raise ScmServiceError(
             "INVALID_PAGINATION", "pagina debe ser >= 1 y limite debe estar entre 1 y 100.", status_code=400,
         )
+    start_at, end_at = _movement_date_bounds(fecha_desde, fecha_hasta)
     manga_code = str(manga or "").strip() or None
     actor, _, locations_by_class, warehouses_by_class = _read_scope(session, actor_id)
     manga_codes = {manga_code} if manga_code else set()
@@ -583,7 +588,6 @@ def list_inventory_weighings(session, *, actor_id, manga=None, page=1, limit=25)
         include_production=actor.tiene_capacidad("MANGA_PESAJE_VER"),
     )
     base = union_all(*sources).subquery("real_measurements")
-    total = session.scalar(select(func.count()).select_from(base)) or 0
     # Compute the predecessor on the comparable subset.  Joining it back to
     # the complete stream keeps annulled readings visible without allowing an
     # annulled value to become the predecessor of a later valid reading.
@@ -596,10 +600,25 @@ def list_inventory_weighings(session, *, actor_id, manga=None, page=1, limit=25)
         comparable.c.stable_id.label("variation_id"),
         previous.label("variation"),
     ).subquery("measurement_variations")
-    query = (
+    with_variation = (
         select(base, (base.c.net - variations.c.variation).label("variation"))
         .outerjoin(variations, variations.c.variation_id == base.c.stable_id)
-        .order_by(base.c.event_at.desc(), base.c.stable_id.desc())
+    ).subquery("measurements_with_variation")
+    base_date_filter = []
+    if start_at is not None:
+        base_date_filter.append(base.c.event_at >= start_at)
+    if end_at is not None:
+        base_date_filter.append(base.c.event_at < end_at)
+    total = session.scalar(select(func.count()).select_from(base).where(*base_date_filter)) or 0
+    date_filter = []
+    if start_at is not None:
+        date_filter.append(with_variation.c.event_at >= start_at)
+    if end_at is not None:
+        date_filter.append(with_variation.c.event_at < end_at)
+    query = (
+        select(with_variation)
+        .where(*date_filter)
+        .order_by(with_variation.c.event_at.desc(), with_variation.c.stable_id.desc())
         .offset((page - 1) * limit)
         .limit(limit)
     )

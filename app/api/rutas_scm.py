@@ -640,6 +640,8 @@ def inventario_kardex_piezas_pesajes():
         manga=request.args.get("manga"),
         page=request.args.get("pagina", 1),
         limit=request.args.get("limite", 25),
+        fecha_desde=request.args.get("fecha_desde"),
+        fecha_hasta=request.args.get("fecha_hasta"),
     ))
 
 

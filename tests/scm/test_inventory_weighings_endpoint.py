@@ -73,7 +73,7 @@ def test_pesajes_kardex_returns_real_mesa_measurements_and_delta(app, client, sc
         db.session.add(manga)
         db.session.flush()
         for index, net in enumerate((Decimal("6.200"), Decimal("6.800")), start=1):
-            captured = datetime(2026, 11, 30, 10 + index, tzinfo=timezone.utc)
+            captured = datetime(2026, 11, 30, 4 if index == 1 else 10, tzinfo=timezone.utc)
             db.session.add(ScmMesaInventarioPesaje(
                 manga_id=manga.id, bruto_kg=net, tara_kg=Decimal("0"), neto_kg=net,
                 lectura_id=f"reading-{index}", station_id="MESA-TEST", captura_base="NT",
@@ -97,6 +97,18 @@ def test_pesajes_kardex_returns_real_mesa_measurements_and_delta(app, client, sc
     assert payload["items"][0]["neto_kg"] == "6.800"
     assert payload["items"][0]["variacion_kg"] == "0.600"
     assert payload["items"][0]["zona"] == "Cuarto de llantas – 2.º piso"
+
+    civil_day = client.get(
+        "/api/scm/v1/inventario/kardex-piezas/pesajes",
+        headers={"X-Actor-Id": str(actor_id)},
+        query_string={
+            "manga": "INV-MESA-TEST", "fecha_desde": "2026-11-30",
+            "fecha_hasta": "2026-11-30", "limite": "1",
+        },
+    )
+    assert civil_day.status_code == 200
+    assert civil_day.get_json()["total"] == 1
+    assert civil_day.get_json()["items"][0]["variacion_kg"] == "0.600"
 
 
 def test_pesajes_kardex_does_not_execute_production_source_without_manga_permission(
@@ -155,6 +167,35 @@ def test_pesajes_kardex_production_source_is_queryable_when_granted(app, client,
 
     assert response.status_code == 200
     assert response.get_json() == {"items": [], "total": 0}
+
+
+def test_pesajes_kardex_rejects_invalid_or_inverted_civil_date_range(app, client, scm_config):
+    from app import db
+    from app.models.scm_catalogos import ScmCapacidad
+    from app.models.trabajador import RolOperativo, Trabajador
+
+    with app.app_context():
+        actor = Trabajador.query.filter_by(codigo="TRB-01").one()
+        role = RolOperativo.query.filter_by(codigo="GERENTE_GENERAL").one()
+        capability = ScmCapacidad.query.filter_by(codigo="INVENTARIO_VER").one()
+        if role not in actor.roles:
+            actor.roles.append(role)
+        if capability not in role.capacidades:
+            role.capacidades.append(capability)
+        db.session.commit()
+        actor_id = actor.id
+
+    for params in (
+        {"fecha_desde": "2026-02-30"},
+        {"fecha_hasta": "2026-1-1"},
+        {"fecha_desde": "2026-12-02", "fecha_hasta": "2026-12-01"},
+    ):
+        response = client.get(
+            "/api/scm/v1/inventario/kardex-piezas/pesajes",
+            headers={"X-Actor-Id": str(actor_id)}, query_string=params,
+        )
+        assert response.status_code == 422
+        assert response.get_json()["error"]["code"] in {"INVALID_DATE", "INVALID_DATE_RANGE"}
 
 
 def test_pesajes_kardex_reads_simple_return_and_new_union_without_origin_projection(
