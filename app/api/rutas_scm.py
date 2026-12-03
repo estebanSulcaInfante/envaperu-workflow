@@ -630,6 +630,19 @@ def inventario_kardex_piezas_por_habitacion():
     return jsonify(list_physical_inventory(db.session, actor_id=_actor_id()))
 
 
+@scm_bp.get("/inventario/kardex-piezas/pesajes")
+def inventario_kardex_piezas_pesajes():
+    from app.services.scm_inventory_weighings_service import list_inventory_weighings
+
+    return jsonify(list_inventory_weighings(
+        db.session,
+        actor_id=_actor_id(),
+        manga=request.args.get("manga"),
+        page=request.args.get("pagina", 1),
+        limit=request.args.get("limite", 25),
+    ))
+
+
 @scm_bp.get("/inventario/kardex-piezas/inventario-inicial")
 def inventario_kardex_piezas_inventario_inicial():
     return jsonify(list_initial_inventory(
