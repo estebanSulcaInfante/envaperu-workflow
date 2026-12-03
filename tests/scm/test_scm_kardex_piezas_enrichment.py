@@ -448,6 +448,112 @@ def test_kardex_acepta_seleccion_multiple_or_en_saldos_movimientos_excel_y_resum
     assert {row[rows[0].index("Artículo SCM ID")] for row in rows[1:]} == {article_id, wip_id}
 
 
+def test_kardex_totales_son_globales_filtrados_y_no_dependen_de_cursor_o_limite(
+    app, client, scm_config,
+):
+    actor_id, article_id, wip_id, balance_ids = _catalog_fixture(app)
+    from app.models.scm_auditoria import ScmOperacion
+    from app.models.scm_inventory_kg import ScmMovimientoInventarioKg, ScmSaldoInventarioKg
+
+    with app.app_context():
+        balances = [db.session.get(ScmSaldoInventarioKg, balance_id) for balance_id in balance_ids]
+        balances[0].cantidad_reservada_kg = 0.500
+        balances[0].cantidad_no_disponible_kg = 0.250
+        balances[1].cantidad_reservada_kg = 1.000
+        balances[1].cantidad_no_disponible_kg = 0.500
+        for movement in ScmMovimientoInventarioKg.query.filter(
+            ScmMovimientoInventarioKg.saldo_id.in_(balance_ids)
+        ):
+            movement.created_at = datetime(2026, 11, 30, 12, tzinfo=timezone.utc)
+        for delta, result in ((-1, 2), (2, 4)):
+            operation = ScmOperacion(
+                operation_id=uuid4(), endpoint="test/kardex-totales", actor_id=actor_id,
+                request_sha256="0" * 64, estado_http=201, response_json={},
+            )
+            db.session.add(operation)
+            db.session.add(ScmMovimientoInventarioKg(
+                saldo_id=balance_ids[0], tipo="AJUSTE_NEGATIVO" if delta < 0 else "AJUSTE_POSITIVO",
+                cantidad_delta_kg=delta, saldo_fisico_resultante_kg=result, motivo="Totales",
+                actor_id=actor_id, operation_id=operation.operation_id,
+                projection_sha256="0" * 64, peso_neto_snapshot_kg=abs(delta),
+                pesada_at_snapshot=datetime(2026, 11, 30, 12, tzinfo=timezone.utc),
+                created_at=datetime(2026, 11, 30, 12, tzinfo=timezone.utc),
+            ))
+        db.session.commit()
+
+    headers = _headers(actor_id)
+    common = {
+        "kardex": "PIEZAS_WIP", "unidad": "KG",
+        "pieza_id": f"ARTICULO:{article_id},WIP:{wip_id}", "q": "KARDEX",
+        "ubicacion": "PZ-KARDEX-A1",
+    }
+    first_balances = client.get(
+        "/api/scm/v1/inventario/explorador", headers=headers,
+        query_string={**common, "limite": 1},
+    )
+    assert first_balances.status_code == 200
+    balance_payload = first_balances.get_json()
+    assert balance_payload["page"]["total"] == 2
+    assert balance_payload["totales"] == {
+        "fisico_kg": "7.000", "reservado_kg": "1.500",
+        "no_disponible_kg": "0.750", "libre_kg": "4.750",
+    }
+    second_balances = client.get(
+        "/api/scm/v1/inventario/explorador", headers=headers,
+        query_string={**common, "limite": 1, "cursor": balance_payload["page"]["next_cursor"]},
+    )
+    assert second_balances.status_code == 200
+    assert second_balances.get_json()["totales"] == balance_payload["totales"]
+
+    movement_common = {
+        **common, "fecha_desde": "2026-11-30", "fecha_hasta": "2026-11-30",
+        "limite": 1,
+    }
+    first_movements = client.get(
+        "/api/scm/v1/inventario/movimientos", headers=headers,
+        query_string=movement_common,
+    )
+    assert first_movements.status_code == 200
+    movement_payload = first_movements.get_json()
+    assert movement_payload["page"]["total"] == 4
+    assert movement_payload["totales"] == {
+        "entradas_kg": "9.000", "salidas_kg": "1.000", "saldo_neto_kg": "8.000",
+    }
+    second_movements = client.get(
+        "/api/scm/v1/inventario/movimientos", headers=headers,
+        query_string={**movement_common, "cursor": movement_payload["page"]["next_cursor"]},
+    )
+    assert second_movements.status_code == 200
+    assert second_movements.get_json()["totales"] == movement_payload["totales"]
+
+    filtered = client.get(
+        "/api/scm/v1/inventario/movimientos", headers=headers,
+        query_string={**movement_common, "q": "WIP"},
+    )
+    assert filtered.status_code == 200
+    assert filtered.get_json()["totales"] == {
+        "entradas_kg": "4.000", "salidas_kg": "0.000", "saldo_neto_kg": "4.000",
+    }
+
+    empty = client.get(
+        "/api/scm/v1/inventario/explorador", headers=headers,
+        query_string={**common, "pieza_id": "ARTICULO:999999"},
+    )
+    assert empty.status_code == 200
+    assert empty.get_json()["totales"] == {
+        "fisico_kg": "0.000", "reservado_kg": "0.000",
+        "no_disponible_kg": "0.000", "libre_kg": "0.000",
+    }
+    empty_movements = client.get(
+        "/api/scm/v1/inventario/movimientos", headers=headers,
+        query_string={**movement_common, "pieza_id": "ARTICULO:999999"},
+    )
+    assert empty_movements.status_code == 200
+    assert empty_movements.get_json()["totales"] == {
+        "entradas_kg": "0.000", "salidas_kg": "0.000", "saldo_neto_kg": "0.000",
+    }
+
+
 def test_kardex_export_sin_filas_conserva_dos_hojas_sin_filtros(app, client, scm_config):
     actor_id, _, _, _ = _catalog_fixture(app)
     response = client.get(

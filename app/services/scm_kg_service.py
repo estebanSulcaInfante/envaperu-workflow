@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import String, and_, cast, false, func, or_, select
+from sqlalchemy import String, and_, case, cast, false, func, or_, select
 from sqlalchemy.orm import aliased
 from sqlalchemy.orm import contains_eager
 
@@ -201,6 +201,10 @@ def deactivate_article_from_kg(session, *, article_id):
 
 def kg_balance_payload(balance):
     return balance.to_dict()
+
+
+def _kg_total_text(value):
+    return format(Decimal(str(value or 0)).quantize(Decimal("0.001")), "f")
 
 
 def kg_piece_selector_key(pieza_id):
@@ -734,7 +738,16 @@ def explore_kg_movements(session, *, actor_id, query=None, location=None, sort="
     if selector_key:
         ledger = f"{ledger}:{selector_key}"
     decoded = _decode_inventory_cursor(cursor, ledger=ledger, sort=sort, date_scope=date_scope)
-    total = session.scalar(statement.with_only_columns(func.count(movement.id)))
+    delta = movement.cantidad_delta_kg
+    aggregate = session.execute(
+        statement.with_only_columns(
+            func.count(movement.id),
+            func.sum(case((delta > 0, delta), else_=0)),
+            func.sum(case((delta < 0, -delta), else_=0)),
+            func.sum(delta),
+        ).order_by(None)
+    ).one()
+    total, entries, exits, net = aggregate
     after = _cursor_condition(decoded, sort=sort, primary=movement.created_at, row_id=movement.id)
     if after is not None:
         statement = statement.where(after)
@@ -760,6 +773,11 @@ def explore_kg_movements(session, *, actor_id, query=None, location=None, sort="
     return {
         "items": [kg_movement_payload(row, row_metadata.get(row.id)) for row in visible],
         "page": {"total": total, "limit": limit, "has_more": next_cursor is not None, "next_cursor": next_cursor},
+        "totales": {
+            "entradas_kg": _kg_total_text(entries),
+            "salidas_kg": _kg_total_text(exits),
+            "saldo_neto_kg": _kg_total_text(net),
+        },
         "unidad": "KG", "unidad_inventario": "KG", **_read_metadata(scope),
     }
 
@@ -857,9 +875,16 @@ def explore_kg_balances(session, *, actor_id, query=None, location=None, warehou
         select(*columns).select_from(base_from)
         .where(*page_conditions).order_by(*ordering).limit(safe_limit + 1)
     ).mappings().all()
-    total = session.scalar(
-        select(func.count()).select_from(base_from).where(*conditions)
-    ) or 0
+    aggregate = session.execute(
+        select(
+            func.count(),
+            func.sum(ScmSaldoInventarioKg.cantidad_fisica_kg),
+            func.sum(ScmSaldoInventarioKg.cantidad_reservada_kg),
+            func.sum(ScmSaldoInventarioKg.cantidad_no_disponible_kg),
+            func.sum(free),
+        ).select_from(base_from).where(*conditions)
+    ).one()
+    total, physical, reserved, unavailable, available = aggregate
     visible = rows[:safe_limit]
     row_metadata = _kg_row_metadata(session, [
         {
@@ -904,6 +929,12 @@ def explore_kg_balances(session, *, actor_id, query=None, location=None, warehou
     return {
         "items": items, "unidad": "KG", "unidad_inventario": "KG",
         "page": {"next_cursor": next_cursor, "limit": safe_limit, "has_more": next_cursor is not None, "total": int(total)},
+        "totales": {
+            "fisico_kg": _kg_total_text(physical),
+            "reservado_kg": _kg_total_text(reserved),
+            "no_disponible_kg": _kg_total_text(unavailable),
+            "libre_kg": _kg_total_text(available),
+        },
         "filters": {"kardex": "PIEZAS_WIP", "unidad": "KG", "q": str(query or "").strip(),
                     "pieza_id": ",".join(kg_piece_selector_keys(pieza_id)) or None,
                     "ubicacion": str(location or "").strip().upper() or None,
