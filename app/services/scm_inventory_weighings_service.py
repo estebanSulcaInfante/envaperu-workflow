@@ -564,12 +564,12 @@ def list_inventory_weighings(
     """Return real measurements in stable reverse chronological order."""
     try:
         page = int(page or 1)
-        limit = int(limit or 25)
+        limit = None if limit is None else int(limit or 25)
     except (TypeError, ValueError) as error:
         raise ScmServiceError(
             "INVALID_PAGINATION", "pagina y limite deben ser enteros positivos.", status_code=400,
         ) from error
-    if page < 1 or limit < 1 or limit > 100:
+    if page < 1 or (limit is not None and (limit < 1 or limit > 100)):
         raise ScmServiceError(
             "INVALID_PAGINATION", "pagina debe ser >= 1 y limite debe estar entre 1 y 100.", status_code=400,
         )
@@ -609,19 +609,17 @@ def list_inventory_weighings(
         base_date_filter.append(base.c.event_at >= start_at)
     if end_at is not None:
         base_date_filter.append(base.c.event_at < end_at)
-    total = session.scalar(select(func.count()).select_from(base).where(*base_date_filter)) or 0
     date_filter = []
     if start_at is not None:
         date_filter.append(with_variation.c.event_at >= start_at)
     if end_at is not None:
         date_filter.append(with_variation.c.event_at < end_at)
-    query = (
-        select(with_variation)
-        .where(*date_filter)
-        .order_by(with_variation.c.event_at.desc(), with_variation.c.stable_id.desc())
-        .offset((page - 1) * limit)
-        .limit(limit)
+    query = select(with_variation).where(*date_filter).order_by(
+        with_variation.c.event_at.desc(), with_variation.c.stable_id.desc(),
     )
+    if limit is not None:
+        total = session.scalar(select(func.count()).select_from(base).where(*base_date_filter)) or 0
+        query = query.offset((page - 1) * limit).limit(limit)
     rows = session.execute(query).mappings().all()
     items = []
     for row in rows:
@@ -639,7 +637,15 @@ def list_inventory_weighings(
             "estado": row["state"],
             "zona": ZONE_NAMES.get(row["zone"], row["zone"]) if row["zone"] else None,
         })
-    return {"items": items, "total": int(total)}
+    return {"items": items, "total": len(items) if limit is None else int(total)}
 
 
-__all__ = ["list_inventory_weighings"]
+def export_inventory_weighings(session, *, actor_id, manga=None, fecha_desde=None, fecha_hasta=None):
+    """Load the filtered stream once for a workbook export."""
+    return list_inventory_weighings(
+        session, actor_id=actor_id, manga=manga, page=1, limit=None,
+        fecha_desde=fecha_desde, fecha_hasta=fecha_hasta,
+    )
+
+
+__all__ = ["list_inventory_weighings", "export_inventory_weighings"]

@@ -578,13 +578,13 @@ def test_descargas_por_tabla_respetan_busqueda_ubicacion_y_disponibilidad(app, c
     actor_id, _, _, _ = _catalog_fixture(app)
     headers = _headers(actor_id)
     url = "/api/scm/v1/inventario/kardex-piezas/exportar"
-    for table, sheet in (("saldos", "Saldos"), ("movimientos", "Movimientos")):
+    for table, sheetnames in (("saldos", ["Saldos", "Resumen stock"]), ("movimientos", ["Movimientos", "Resumen movimientos"])):
         response = client.get(url, headers=headers, query_string={
             "tabla": table, "q": "WIP-KARDEX-001", "ubicacion": "PZ-KARDEX-A1",
         })
         assert response.status_code == 200
         workbook = load_workbook(BytesIO(response.data))
-        assert workbook.sheetnames == [sheet]
+        assert workbook.sheetnames == sheetnames
         rows = list(workbook.active.values)
         assert len(rows) == 2
         assert rows[1][rows[0].index("Código artículo")] == "WIP-KARDEX-001"
@@ -612,7 +612,7 @@ def test_export_inventario_da_solo_mangas_con_filtros_de_habitacion(app, client,
                            query_string={"tabla": "inventario", "zona": zone, "q": query})
         assert reply.status_code == 200
         book = load_workbook(BytesIO(reply.data))
-        assert book.sheetnames == ["Inventario por habitación"]
+        assert book.sheetnames == ["Inventario por habitación", "Resumen por habitación", "Piezas sin pesaje"]
         rows = list(book.active.values)
         assert len(rows) == 2
         assert rows[1][rows[0].index("Manga")] == expected
@@ -680,7 +680,7 @@ def test_kardex_movements_date_bounds_are_independent_and_exported(app, client, 
     rows = list(workbook["Movimientos"].values)
     assert len(rows) == 2
     created_column = rows[0].index("Creado")
-    assert rows[1][created_column] == "2026-11-29T23:59:00-05:00"
+    assert rows[1][created_column] == datetime(2026, 11, 29, 23, 59)
 
 
 def test_kardex_movements_reject_invalid_or_inverted_date_filters(app, client, scm_config):
@@ -930,7 +930,7 @@ def test_stock_explorer_expone_zonas_y_ultimo_inventariado_sin_anulados(app, cli
     exported_row = dict(zip(headers, rows[1]))
     assert exported_row["Zonas registradas"] == "Almacén general de piezas – 1.er piso"
     assert exported_row["Sin zona registrada"] is True
-    assert exported_row["Último inventariado"] == "2026-12-01T21:00:00-05:00"
+    assert exported_row["Último inventariado"] == datetime(2026, 12, 1, 21)
     assert any(str(header).startswith("Zona informada el") for header in headers)
     assert exported_row["Tipo último inventariado"] == "CONTEO_C66"
     assert exported_row["Clase evidencia último inventariado"] == "LECTURA_HABITACION"

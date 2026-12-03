@@ -1,5 +1,8 @@
 from datetime import datetime, timezone
 from decimal import Decimal
+from io import BytesIO
+
+from openpyxl import load_workbook
 
 
 def test_pesajes_kardex_requires_inventory_view_capability(app, client):
@@ -17,6 +20,9 @@ def test_pesajes_kardex_requires_inventory_view_capability(app, client):
 
     assert response.status_code == 403
     assert response.get_json()["error"]["code"] == "CAPABILITY_REQUIRED"
+    exported = client.get("/api/scm/v1/inventario/kardex-piezas/exportar",
+                          headers={"X-Actor-Id": str(actor_id)}, query_string={"tabla": "pesajes"})
+    assert exported.status_code == 403
 
 
 def test_pesajes_kardex_accepts_page_and_limit_without_public_side_channel(app, client, scm_config):
@@ -109,6 +115,20 @@ def test_pesajes_kardex_returns_real_mesa_measurements_and_delta(app, client, sc
     assert civil_day.status_code == 200
     assert civil_day.get_json()["total"] == 1
     assert civil_day.get_json()["items"][0]["variacion_kg"] == "0.600"
+
+    exported = client.get(
+        "/api/scm/v1/inventario/kardex-piezas/exportar",
+        headers={"X-Actor-Id": str(actor_id)},
+        query_string={"tabla": "pesajes", "manga": "INV-MESA-TEST"},
+    )
+    assert exported.status_code == 200
+    workbook = load_workbook(BytesIO(exported.data), read_only=True, data_only=True)
+    assert workbook.sheetnames == ["Pesajes"]
+    rows = list(workbook["Pesajes"].values)
+    assert len(rows) == 3
+    assert rows[0][0:2] == ("Manga", "Fecha (America/Lima)")
+    assert isinstance(rows[1][1], datetime)
+    assert rows[1][7] == 6.8
 
 
 def test_pesajes_kardex_does_not_execute_production_source_without_manga_permission(
@@ -376,6 +396,12 @@ def test_pesajes_kardex_reads_simple_return_and_new_union_without_origin_project
         ))
         db.session.commit()
         actor_id = actor.id
+        denied_actor = Trabajador(
+            codigo=f"TRB-DENIED-{uuid4().hex[:8]}", nombres="Sin", apellidos="Permiso", activo=True,
+        )
+        db.session.add(denied_actor)
+        db.session.commit()
+        denied_actor_id = denied_actor.id
 
     simple_response = client.get(
         "/api/scm/v1/inventario/kardex-piezas/pesajes",
@@ -387,6 +413,12 @@ def test_pesajes_kardex_reads_simple_return_and_new_union_without_origin_project
         headers={"X-Actor-Id": str(actor_id)},
         query_string={"manga": "UNION-NEW-RETURN"},
     )
+    denied_response = client.get(
+        "/api/scm/v1/inventario/kardex-piezas/pesajes",
+        headers={"X-Actor-Id": str(denied_actor_id)},
+        query_string={"manga": "KG-OF-RETURN"},
+    )
+    assert denied_response.status_code == 403
 
     assert simple_response.status_code == 200
     simple_payload = simple_response.get_json()
@@ -405,3 +437,27 @@ def test_pesajes_kardex_reads_simple_return_and_new_union_without_origin_project
     assert union_payload["total"] == 1
     assert union_payload["items"][0]["manga"] == "UNION-NEW-RETURN"
     assert union_payload["items"][0]["neto_kg"] == "3.000"
+
+    with app.app_context():
+        actor = db.session.get(Trabajador, actor_id)
+        production = ScmCapacidad.query.filter_by(codigo="MANGA_PESAJE_VER").one()
+        for actor_role in actor.roles:
+            if production in actor_role.capacidades:
+                actor_role.capacidades.remove(production)
+        db.session.commit()
+    no_production = client.get(
+        "/api/scm/v1/inventario/kardex-piezas/pesajes",
+        headers={"X-Actor-Id": str(actor_id)},
+        query_string={"manga": "KG-OF-RETURN"},
+    )
+    assert no_production.status_code == 200
+    assert no_production.get_json()["total"] == 3
+    assert all("producción" not in (item["operacion"] or "").lower() for item in no_production.get_json()["items"])
+    exported = client.get("/api/scm/v1/inventario/kardex-piezas/exportar",
+                          headers={"X-Actor-Id": str(actor_id)},
+                          query_string={"tabla": "pesajes", "manga": "KG-OF-RETURN"})
+    assert exported.status_code == 200
+    workbook = load_workbook(BytesIO(exported.data), read_only=True)
+    rows = workbook["Pesajes"].values
+    headers = next(rows)
+    assert [row[headers.index("ID")] for row in rows] == [i["id"] for i in no_production.get_json()["items"]]

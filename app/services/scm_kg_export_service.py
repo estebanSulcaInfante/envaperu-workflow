@@ -1,6 +1,6 @@
 """Workbook export for the protected piece/WIP KG subledger."""
 
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from io import BytesIO
 from zoneinfo import ZoneInfo
 
@@ -66,6 +66,27 @@ def _metadata_lima_iso(value):
     return _lima_iso(value)
 
 
+def _excel_datetime(value):
+    if not value:
+        return None
+    if isinstance(value, str):
+        if len(value) == 10 and value[4] == "-" and value[7] == "-":
+            try:
+                return date.fromisoformat(value)
+            except ValueError:
+                return value
+        try:
+            value = datetime.fromisoformat(value)
+        except ValueError:
+            return value
+    if not isinstance(value, datetime):
+        return value
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    value = value.astimezone(LIMA).replace(tzinfo=None)
+    return value
+
+
 def _write_sheet(workbook, title, headers, rows, table_name):
     sheet = workbook.create_sheet(title)
     sheet.append(headers)
@@ -76,8 +97,9 @@ def _write_sheet(workbook, title, headers, rows, table_name):
         cell.font = Font(color="FFFFFF", bold=True)
         cell.fill = header_fill
     sheet.freeze_panes = "A2"
-    if sheet.max_row > 1:
-        table_ref = f"A1:{get_column_letter(len(headers))}{sheet.max_row}"
+    max_row = sheet.max_row
+    if max_row > 1:
+        table_ref = f"A1:{get_column_letter(len(headers))}{max_row}"
         table = Table(displayName=table_name, ref=table_ref)
         table.tableStyleInfo = TableStyleInfo(
             name="TableStyleMedium2", showFirstColumn=False,
@@ -85,12 +107,22 @@ def _write_sheet(workbook, title, headers, rows, table_name):
         )
         sheet.add_table(table)
     for column_number, header in enumerate(headers, 1):
-        values = [str(header)] + [str(sheet.cell(row, column_number).value or "") for row in range(2, sheet.max_row + 1)]
+        values = [str(header)] + [str(sheet.cell(row, column_number).value or "") for row in range(2, max_row + 1)]
         sheet.column_dimensions[get_column_letter(column_number)].width = min(max(len(value) for value in values) + 2, 42)
+        if "kg" in str(header).lower():
+            for row in range(2, max_row + 1):
+                sheet.cell(row, column_number).number_format = "0.000"
+        if "fecha" in str(header).lower() or "creado" in str(header).lower() or "actualizado" in str(header).lower():
+            for row in range(2, max_row + 1):
+                cell_value = sheet.cell(row, column_number).value
+                if isinstance(cell_value, datetime):
+                    sheet.cell(row, column_number).number_format = "yyyy-mm-dd hh:mm:ss"
+                elif isinstance(cell_value, date):
+                    sheet.cell(row, column_number).number_format = "yyyy-mm-dd"
     return sheet
 
 
-def _write_balances(workbook, session, actor_id, article_filter, filters):
+def _write_balances(workbook, session, actor_id, article_filter, filters, *, include_summary=False, excel_dates=False):
     balance = ScmSaldoInventarioKg
     location = ScmUbicacionInventario
     conditions, _, _, ordering, _ = kg_balance_selection(
@@ -147,6 +179,7 @@ def _write_balances(workbook, session, actor_id, article_filter, filters):
     balance_values = []
     for row in balance_rows:
         identity = balance_metadata.get(row["balance_id"], {})
+        evidence = inventory_metadata.get(row["balance_id"], {}).get("ultimo_inventariado") or {}
         balance_values.append([
             row["warehouse_name"] or row["warehouse_code"] or (str(row["almacen_id"]) if row["almacen_id"] else None),
             identity.get("pieza_id"), identity.get("pieza_nombre"),
@@ -157,21 +190,28 @@ def _write_balances(workbook, session, actor_id, article_filter, filters):
             identity.get("pieza_codigo"), identity.get("pieza_clave"), str(row["balance_id"]), row["article_id"],
             row["article_code"], row["article_name"], row["class_name"], row["location_code"],
             row["location_name"], _as_float(row["cantidad_retirada_kg"]), row["atributo_proceso"], row["version"],
-            row["updated_at"].isoformat() if row["updated_at"] else None,
-            _lima_iso(latest.get(row["balance_id"])),
+            _excel_datetime(row["updated_at"]) if excel_dates else (row["updated_at"].isoformat() if row["updated_at"] else None),
+            _excel_datetime(latest.get(row["balance_id"])) if excel_dates else _lima_iso(latest.get(row["balance_id"])),
             " · ".join(inventory_metadata.get(row["balance_id"], {}).get("zonas_registradas", [])),
             inventory_metadata.get(row["balance_id"], {}).get("sin_zona_registrada", False),
-            _metadata_lima_iso((inventory_metadata.get(row["balance_id"], {}).get("ultimo_inventariado") or {}).get("fecha")),
-            (inventory_metadata.get(row["balance_id"], {}).get("ultimo_inventariado") or {}).get("fecha_referencia"),
-            (inventory_metadata.get(row["balance_id"], {}).get("ultimo_inventariado") or {}).get("tipo"),
-            (inventory_metadata.get(row["balance_id"], {}).get("ultimo_inventariado") or {}).get("clase_evidencia"),
-            (inventory_metadata.get(row["balance_id"], {}).get("ultimo_inventariado") or {}).get("estado_sesion"),
+            _excel_datetime(evidence.get("fecha")) if excel_dates else _metadata_lima_iso(evidence.get("fecha")),
+            _excel_datetime(evidence.get("fecha_referencia")) if excel_dates else evidence.get("fecha_referencia"),
+            evidence.get("tipo"), evidence.get("clase_evidencia"), evidence.get("estado_sesion"),
         ])
 
     _write_sheet(workbook, "Saldos", balance_headers, balance_values, "SaldosKardex")
+    if include_summary:
+        _write_sheet(
+            workbook, "Resumen stock", ["Métrica", "Valor (kg)"], [
+                ["Stock registrado", float(sum(row["cantidad_fisica_kg"] for row in balance_rows))],
+                ["Reservado", float(sum(row["cantidad_reservada_kg"] for row in balance_rows))],
+                ["No disponible", float(sum(row["cantidad_no_disponible_kg"] for row in balance_rows))],
+                ["Libre", float(sum(row["cantidad_fisica_kg"] - row["cantidad_reservada_kg"] - row["cantidad_no_disponible_kg"] for row in balance_rows))],
+            ], "ResumenStockKardex",
+        )
 
 
-def _write_movements(workbook, session, actor_id, article_filter, filters, default_sort):
+def _write_movements(workbook, session, actor_id, article_filter, filters, default_sort, *, excel_dates=False):
     location = ScmUbicacionInventario
     movement_query, _, ordering = kg_movement_selection(
         session, actor_id, filters.get("q"), filters.get("ubicacion"), filters.get("ordenar", default_sort),
@@ -220,10 +260,18 @@ def _write_movements(workbook, session, actor_id, article_filter, filters, defau
             movement.saldo.articulo.nombre, movement.saldo.articulo.clase,
             movement.saldo.ubicacion.codigo, movement.tipo, movement.motivo,
             movement.referencia_tipo, movement.referencia_id, movement.actor_id,
-            str(movement.operation_id), _lima_iso(movement.created_at),
+            str(movement.operation_id), _excel_datetime(movement.created_at) if excel_dates else _lima_iso(movement.created_at),
         ])
 
     _write_sheet(workbook, "Movimientos", movement_headers, movement_values, "MovimientosKardex")
+    if default_sort == "RECIENTES":
+        entries = sum(item.cantidad_delta_kg for item in movements if item.cantidad_delta_kg > 0)
+        exits = sum(-item.cantidad_delta_kg for item in movements if item.cantidad_delta_kg < 0)
+        _write_sheet(
+            workbook, "Resumen movimientos", ["Métrica", "Valor (kg)"], [
+                ["Entradas", float(entries)], ["Salidas", float(exits)], ["Saldo del período", float(entries - exits)],
+            ], "ResumenMovimientosKardex",
+        )
 
 
 def _write_physical_inventory(workbook, session, actor_id, filters):
@@ -237,19 +285,21 @@ def _write_physical_inventory(workbook, session, actor_id, filters):
     headers = ["Manga", "OF", "OT", "Pieza", "Color", "Habitación", "Origen", "Última observación",
                "Fecha de pesaje", "Neto registrado (kg)", "Disponible (kg)", "Estado de inventario", "Custodia",
                "Estado de repesaje", "Neto observado en repesaje (kg)"]
+    filtered_items = []
     rows = []
     for item in data["items"]:
         if zone and (item.get("zona_codigo") or "SIN_ZONA") != zone:
             continue
         if query and query not in " ".join(str(item[key]) for key in search_keys if item.get(key)).lower():
             continue
+        filtered_items.append(item)
         registered = item.get("neto_kardex_kg")
         if registered is None:
             registered = item.get("neto_kg")
         rows.append([
             item["manga"], item.get("of"), item.get("ot"), item.get("pieza"), item.get("color"),
             item.get("zona") or item.get("zona_codigo") or "Zona por confirmar", item.get("origen_nombre") or item.get("origen"),
-            item.get("fecha_observacion"), item.get("fecha_pesaje"),
+            _excel_datetime(item.get("fecha_observacion")), _excel_datetime(item.get("fecha_pesaje")),
             _as_float(registered) if registered is not None else None,
             _as_float(item["disponible_kg"]) if item.get("disponible_kg") is not None else None,
             item.get("estado_nombre") or item.get("estado"), item.get("custodia_nombre") or item.get("custodia"),
@@ -257,6 +307,56 @@ def _write_physical_inventory(workbook, session, actor_id, filters):
             _as_float(item["neto_observado_kg"]) if item.get("neto_observado_kg") is not None else None,
         ])
     _write_sheet(workbook, "Inventario por habitación", headers, rows, "InventarioPorHabitacion")
+    by_zone = {}
+    for item in filtered_items:
+        zone_name = item.get("zona") or item.get("zona_codigo") or "Zona por confirmar"
+        current = by_zone.setdefault(zone_name, [0, 0.0, 0.0])
+        current[0] += 1
+        registered = item.get("neto_kardex_kg")
+        current[1] += _as_float(registered if registered is not None else item.get("neto_kg"))
+        current[2] += _as_float(item.get("disponible_kg"))
+    no_weight = []
+    for item in data.get("pendientes", []):
+        if zone and (item.get("zona_codigo") or "SIN_ZONA") != zone:
+            continue
+        if query and query not in " ".join(str(item.get(key)) for key in search_keys if item.get(key)).lower():
+            continue
+        no_weight.append(item)
+    _write_sheet(
+        workbook, "Resumen por habitación", ["Habitación", "Mangas", "Neto (kg)", "Disponible (kg)"],
+        [[zone, values[0], values[1], values[2]] for zone, values in sorted(by_zone.items())],
+        "ResumenHabitacionKardex",
+    )
+    _write_sheet(
+        workbook, "Piezas sin pesaje", ["Manga", "OF", "OT", "Pieza", "Color", "Habitación", "Origen", "Estado"],
+        [[item.get("manga"), item.get("of"), item.get("ot"), item.get("pieza"), item.get("color"), item.get("zona") or item.get("zona_codigo"), item.get("origen_nombre") or item.get("origen"), item.get("estado_nombre") or item.get("estado")] for item in no_weight],
+        "PiezasSinPesajeKardex",
+    )
+
+
+def _write_weighings(workbook, session, actor_id, filters):
+    from app.services.scm_inventory_weighings_service import export_inventory_weighings
+
+    payload = export_inventory_weighings(
+        session, actor_id=actor_id, manga=filters.get("manga"),
+        fecha_desde=filters.get("fecha_desde"), fecha_hasta=filters.get("fecha_hasta"),
+    )
+    headers = [
+        "Manga", "Fecha (America/Lima)", "Operación", "Pieza", "Color",
+        "Bruto (kg)", "Tara (kg)", "Neto (kg)", "Variación (kg)",
+        "Estado", "Zona", "ID",
+    ]
+    values = []
+    for item in payload["items"]:
+        values.append([
+            item.get("manga"), _excel_datetime(item.get("fecha")), item.get("operacion"), item.get("pieza"), item.get("color"),
+            _as_float(item["bruto_kg"]) if item.get("bruto_kg") is not None else None,
+            _as_float(item["tara_kg"]) if item.get("tara_kg") is not None else None,
+            _as_float(item["neto_kg"]) if item.get("neto_kg") is not None else None,
+            _as_float(item["variacion_kg"]) if item.get("variacion_kg") is not None else None,
+            item.get("estado"), item.get("zona"), item.get("id"),
+        ])
+    _write_sheet(workbook, "Pesajes", headers, values, "PesajesKardex")
 
 
 def generate_kg_kardex_xlsx(session, *, actor_id, pieza_id=None, table=None, filters=None, _snapshot=False):
@@ -269,18 +369,26 @@ def generate_kg_kardex_xlsx(session, *, actor_id, pieza_id=None, table=None, fil
                                            table=table, filters=filters, _snapshot=True)
 
     load_actor(session, actor_id, capability="INVENTARIO_VER")
-    if table not in (None, "saldos", "movimientos", "inventario"):
+    if table not in (None, "saldos", "movimientos", "inventario", "pesajes"):
         raise ScmServiceError("INVALID_TABLE", "Selecciona una tabla de piezas y WIP.", status_code=400)
     filters = filters or {}
     article_filter = kg_article_selector(pieza_id)
     workbook = Workbook()
     workbook.remove(workbook.active)
     if table is None or table == "saldos":
-        _write_balances(workbook, session, actor_id, article_filter, filters)
+        _write_balances(
+            workbook, session, actor_id, article_filter, filters,
+            include_summary=table == "saldos", excel_dates=table is not None,
+        )
     if table is None or table == "movimientos":
-        _write_movements(workbook, session, actor_id, article_filter, filters, "ANTIGUOS" if table is None else "RECIENTES")
+        _write_movements(
+            workbook, session, actor_id, article_filter, filters,
+            "ANTIGUOS" if table is None else "RECIENTES", excel_dates=table is not None,
+        )
     if table == "inventario":
         _write_physical_inventory(workbook, session, actor_id, filters)
+    if table == "pesajes":
+        _write_weighings(workbook, session, actor_id, filters)
     output = BytesIO()
     workbook.save(output)
     output.seek(0)
