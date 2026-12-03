@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 from uuid import UUID
 
 from flask import Blueprint, jsonify, request, send_file
@@ -214,6 +215,7 @@ from app.services.scm_inventory_opening_service import (
     submit_inventory_opening,
     update_inventory_opening,
 )
+from app.services.scm_inventario_inicial_service import list_initial_inventory
 from app.services.scm_material_execution_service import (
     confirm_premix,
     emit_reserved_material,
@@ -566,7 +568,9 @@ def presentacion_comercial_actualizar(presentation_id):
 def inventario_saldos_listar():
     if request.args.get("unidad", "UN").strip().upper() == "KG":
         from app.services.scm_kg_service import list_kg_balances
-        return jsonify(list_kg_balances(db.session, actor_id=_actor_id()))
+        return jsonify(list_kg_balances(
+            db.session, actor_id=_actor_id(), pieza_id=request.args.get("pieza_id"),
+        ))
     return jsonify(list_inventory_balances(
         db.session,
         actor_id=_actor_id(),
@@ -582,6 +586,7 @@ def inventario_explorador():
             location=request.args.get("ubicacion"), stock_filter=request.args.get("disponibilidad", "TODOS"),
             warehouse_id=request.args.get("almacen_id"),
             sort=request.args.get("ordenar", "CODIGO"), limit=request.args.get("limite", 25), cursor=request.args.get("cursor"),
+            pieza_id=request.args.get("pieza_id"),
         ))
     return jsonify(explore_inventory_balances(
         db.session,
@@ -597,10 +602,69 @@ def inventario_explorador():
     ))
 
 
+@scm_bp.get("/inventario/kardex-piezas/exportar")
+def inventario_kardex_piezas_exportar():
+    from app.services.scm_kg_export_service import XLSX_MIMETYPE, generate_kg_kardex_xlsx
+
+    pieza_id = request.args.get("pieza_id")
+    table = request.args.get("tabla")
+    workbook = generate_kg_kardex_xlsx(
+        db.session, actor_id=_actor_id(), pieza_id=pieza_id or None, table=table, filters=request.args,
+    )
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M")
+    suffix = f"-{table}" if table else ""
+    if pieza_id:
+        suffix += "-seleccion-multiple" if "," in pieza_id else f"-pieza-{pieza_id.replace(':', '-')}"
+    return send_file(
+        workbook,
+        mimetype=XLSX_MIMETYPE,
+        as_attachment=True,
+        download_name=f"kardex-piezas-wip{suffix}-{timestamp}.xlsx",
+    )
+
+
+@scm_bp.get("/inventario/kardex-piezas/inventario")
+def inventario_kardex_piezas_por_habitacion():
+    from app.services.scm_inventario_inicial_service import list_physical_inventory
+
+    return jsonify(list_physical_inventory(db.session, actor_id=_actor_id()))
+
+
+@scm_bp.get("/inventario/kardex-piezas/pesajes")
+def inventario_kardex_piezas_pesajes():
+    from app.services.scm_inventory_weighings_service import list_inventory_weighings
+
+    return jsonify(list_inventory_weighings(
+        db.session,
+        actor_id=_actor_id(),
+        manga=request.args.get("manga"),
+        page=request.args.get("pagina", 1),
+        limit=request.args.get("limite", 25),
+        fecha_desde=request.args.get("fecha_desde"),
+        fecha_hasta=request.args.get("fecha_hasta"),
+    ))
+
+
+@scm_bp.get("/inventario/kardex-piezas/inventario-inicial")
+def inventario_kardex_piezas_inventario_inicial():
+    return jsonify(list_initial_inventory(
+        db.session,
+        actor_id=_actor_id(),
+    ))
+
+
 @scm_bp.get("/inventario/movimientos")
 def inventario_movimientos_listar():
     if request.args.get("unidad", "UN").strip().upper() == "KG":
-        from app.services.scm_kg_service import list_kg_movements
+        from app.services.scm_kg_service import explore_kg_movements, list_kg_movements
+        if request.args.get("kardex", "").strip().upper() == "PIEZAS_WIP":
+            return jsonify(explore_kg_movements(
+                db.session, actor_id=_actor_id(), query=request.args.get("q"),
+                location=request.args.get("ubicacion"), sort=request.args.get("ordenar", "RECIENTES"),
+                limit=request.args.get("limite", 25), cursor=request.args.get("cursor"),
+                fecha_desde=request.args.get("fecha_desde"), fecha_hasta=request.args.get("fecha_hasta"),
+                pieza_id=request.args.get("pieza_id"),
+            ))
         return jsonify(list_kg_movements(
             db.session, actor_id=_actor_id(), limit=request.args.get("limite", 100),
         ))

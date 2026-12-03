@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 from uuid import uuid4
 
 from app import db
@@ -15,6 +16,7 @@ def test_almacen_configurable_activa_scope_fail_closed(
     app, client, scm_config,
 ):
     from app.models.scm_articulos import ScmArticulo
+    from app.models.scm_auditoria import ScmOperacion
     from app.models.scm_catalogos import ScmMaterial, ScmCategoriaRecepcion
     from app.models.scm_inventory import ScmSaldoInventario, ScmSaldoMaterialInventario
     from app.models.scm_inventory_kg import ScmSaldoInventarioKg
@@ -87,24 +89,75 @@ def test_almacen_configurable_activa_scope_fail_closed(
     )
     assert location.status_code == 201
 
+    outside_warehouse = client.post(
+        "/api/scm/v1/almacenes",
+        headers=_headers(admin_id, operation=True),
+        json={
+            "codigo": "ALM-UAT-B",
+            "nombre": "Almacen fuera de alcance",
+            "tipo": "PIEZAS_WIP",
+        },
+    )
+    assert outside_warehouse.status_code == 201
+    outside_location = client.post(
+        f"/api/scm/v1/almacenes/{outside_warehouse.get_json()['id']}/ubicaciones",
+        headers=_headers(admin_id, operation=True),
+        json={
+            "codigo": "POS-UAT-B1",
+            "nombre": "Posicion B1",
+            "tipo": "POSICION",
+            "clases_articulo": ["PIEZA_COLOR"],
+        },
+    )
+    assert outside_location.status_code == 201
+
     with app.app_context():
         from app.models.scm_inventory import ScmUbicacionInventario
+        from app.models.scm_inventory_kg import ScmMovimientoInventarioKg
 
         persisted_location = ScmUbicacionInventario.query.filter_by(
             codigo="POS-UAT-A1"
+        ).one()
+        persisted_outside_location = ScmUbicacionInventario.query.filter_by(
+            codigo="POS-UAT-B1"
         ).one()
         db.session.add(ScmSaldoInventario(
             articulo_scm_id=article_id,
             ubicacion_id=persisted_location.id,
             cantidad_fisica=12,
         ))
-        db.session.add(ScmSaldoInventarioKg(
+        scoped_kg_balance = ScmSaldoInventarioKg(
             articulo_scm_id=kg_article_id,
             ubicacion_id=persisted_location.id,
             cantidad_fisica_kg=7.250,
             cantidad_reservada_kg=1.250,
             cantidad_no_disponible_kg=0.500,
-        ))
+        )
+        outside_kg_balance = ScmSaldoInventarioKg(
+            articulo_scm_id=kg_article_id,
+            ubicacion_id=persisted_outside_location.id,
+            cantidad_fisica_kg=20.000,
+            cantidad_reservada_kg=2.000,
+            cantidad_no_disponible_kg=3.000,
+        )
+        db.session.add_all([scoped_kg_balance, outside_kg_balance])
+        db.session.flush()
+        for balance, quantity in ((scoped_kg_balance, 7.250), (outside_kg_balance, 20.000)):
+            operation = ScmOperacion(
+                operation_id=uuid4(), endpoint="test/warehouse-scope-totals",
+                actor_id=admin_id, request_sha256="0" * 64,
+                estado_http=201, response_json={},
+            )
+            db.session.add(operation)
+            db.session.add(ScmMovimientoInventarioKg(
+                saldo_id=balance.id, tipo="INGRESO_PRODUCCION",
+                cantidad_delta_kg=quantity, saldo_fisico_resultante_kg=quantity,
+                motivo="Scope totals", actor_id=admin_id,
+                operation_id=operation.operation_id, projection_sha256="0" * 64,
+                peso_neto_snapshot_kg=quantity,
+                pesada_at_snapshot=datetime(2026, 12, 3, 12, tzinfo=timezone.utc),
+                created_at=datetime(2026, 12, 3, 12, tzinfo=timezone.utc),
+            ))
         # An opt-in KG article can retain a legacy UN row; compatibility UN
         # aggregates and the UN explorer preserve this row.
         db.session.add(ScmSaldoInventario(
@@ -139,6 +192,15 @@ def test_almacen_configurable_activa_scope_fail_closed(
     )
     assert hidden_summary.status_code == 200
     assert hidden_summary.get_json()["items"] == []
+    pieces_query = {"unidad": "KG", "kardex": "PIEZAS_WIP"}
+    for resource, field in [("resumen", "piezas_kg"), ("movimientos", "items"), ("explorador", "items")]:
+        restricted = client.get(
+            f"/api/scm/v1/inventario/{resource}", headers=_headers(scoped_id), query_string=pieces_query,
+        )
+        assert restricted.status_code == 200
+        assert restricted.get_json()[field] == []
+        if resource == "resumen":
+            assert restricted.get_json()["ubicaciones"] == []
 
     assigned = client.post(
         f"/api/scm/v1/almacenes/{warehouse['id']}/trabajadores",
@@ -149,6 +211,46 @@ def test_almacen_configurable_activa_scope_fail_closed(
         },
     )
     assert assigned.status_code == 201
+
+    scoped_kg_explorer = client.get(
+        "/api/scm/v1/inventario/explorador",
+        headers=_headers(scoped_id),
+        query_string={"kardex": "PIEZAS_WIP", "unidad": "KG", "limite": 1},
+    )
+    assert scoped_kg_explorer.status_code == 200
+    scoped_kg_payload = scoped_kg_explorer.get_json()
+    assert scoped_kg_payload["page"]["total"] == 1
+    assert scoped_kg_payload["totales"] == {
+        "fisico_kg": "7.250", "reservado_kg": "1.250",
+        "no_disponible_kg": "0.500", "libre_kg": "5.500",
+    }
+    scoped_kg_movements = client.get(
+        "/api/scm/v1/inventario/movimientos",
+        headers=_headers(scoped_id),
+        query_string={"kardex": "PIEZAS_WIP", "unidad": "KG", "limite": 1},
+    )
+    assert scoped_kg_movements.status_code == 200
+    scoped_movement_payload = scoped_kg_movements.get_json()
+    assert scoped_movement_payload["page"]["total"] == 1
+    assert scoped_movement_payload["totales"] == {
+        "entradas_kg": "7.250", "salidas_kg": "0.000", "saldo_neto_kg": "7.250",
+    }
+    transversal_kg_explorer = client.get(
+        "/api/scm/v1/inventario/explorador",
+        headers=_headers(admin_id),
+        query_string={"kardex": "PIEZAS_WIP", "unidad": "KG", "limite": 1},
+    )
+    assert transversal_kg_explorer.status_code == 200
+    assert transversal_kg_explorer.get_json()["page"]["total"] == 2
+    assert transversal_kg_explorer.get_json()["totales"]["fisico_kg"] == "27.250"
+    transversal_kg_movements = client.get(
+        "/api/scm/v1/inventario/movimientos",
+        headers=_headers(admin_id),
+        query_string={"kardex": "PIEZAS_WIP", "unidad": "KG", "limite": 1},
+    )
+    assert transversal_kg_movements.status_code == 200
+    assert transversal_kg_movements.get_json()["page"]["total"] == 2
+    assert transversal_kg_movements.get_json()["totales"]["entradas_kg"] == "27.250"
 
     visible = client.get(
         "/api/scm/v1/inventario/saldos",
