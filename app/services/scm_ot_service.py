@@ -6485,10 +6485,10 @@ def generate_prelabels(
         return replay
     try:
         raw_ids = data.get("manga_ids", [str(manga_id)])
-        if not isinstance(raw_ids, list) or not (1 <= len(raw_ids) <= 2):
+        if not isinstance(raw_ids, list) or not raw_ids:
             raise ScmServiceError(
                 "LABEL_BATCH_SIZE",
-                "Un trabajo de impresion contiene una o dos mangas.",
+                "Un trabajo de impresion contiene al menos una manga.",
                 status_code=422,
             )
         ids = [uuid.UUID(str(value)) for value in raw_ids]
@@ -6510,13 +6510,13 @@ def generate_prelabels(
         if len({item.ot_id for item in ordered}) != 1:
             raise ScmServiceError(
                 "INVALID_LABEL_BATCH",
-                "Las dos mangas deben pertenecer a la misma OT.",
+                "Todas las mangas deben pertenecer a la misma OT.",
                 status_code=422,
             )
         if len({item.trabajo_ot_id for item in ordered}) != 1:
             raise ScmServiceError(
                 "MIXED_COLOR_WORK_LABEL_BATCH",
-                "Las dos mangas deben pertenecer al mismo trabajo de color.",
+                "Todas las mangas deben pertenecer al mismo trabajo de color.",
                 status_code=422,
             )
         labels = []
