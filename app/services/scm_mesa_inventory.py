@@ -2464,8 +2464,6 @@ def vista_revision_sesion(session, actor_id, session_id):
     reason = None
     if not actor.tiene_capacidad("INVENTARIO_AJUSTAR"):
         reason = "Tu cuenta tiene acceso de consulta."
-    elif proposal.solicitada_por_id == actor.id:
-        reason = "Otra cuenta autorizada debe aprobar este conteo."
     return {
         "sesion": summary, "mangas": rows, "version_revision": fingerprint,
         "puede_aprobar": reason is None and proposal.estado == "SOLICITADA",
@@ -2516,8 +2514,6 @@ def _approve_revision(session, actor_id, session_id, data, operation_id):
     ).with_for_update())
     if request_obj is None:
         raise ScmServiceError("REVISION_NOT_REQUESTED", "La sesión no tiene una revisión pendiente de aprobación.", status_code=409)
-    if request_obj.solicitada_por_id == actor.id:
-        raise ScmServiceError("APPROVER_MUST_DIFFER", "La aprobación requiere un actor distinto del solicitante.", status_code=403)
     version = data.get("version_revision")
     if not isinstance(version, str) or len(version) != 64:
         raise ScmServiceError("REVISION_VERSION_REQUIRED", "version_revision debe ser la firma SHA-256 del detalle.", status_code=422)

@@ -99,6 +99,28 @@ def review_actors(app, count_actor):
         return requester.id, approver.id
 
 
+@pytest.fixture
+def capturista_actor(app, review_actors):
+    """A count-only worker must not be promoted to an inventory approver."""
+    with app.app_context():
+        count_role = RolOperativo.query.filter_by(codigo="MESA_CAPTURISTA_ONLY_TEST").first()
+        if count_role is None:
+            count_role = RolOperativo(codigo="MESA_CAPTURISTA_ONLY_TEST", nombre="Mesa capturista only test")
+            db.session.add(count_role)
+            db.session.flush()
+            for code, name in (("INVENTARIO_CONTEO_C66", "Conteo C66"), ("INVENTARIO_VER", "Inventario ver")):
+                capability = ScmCapacidad.query.filter_by(codigo=code).one()
+                count_role.capacidades.append(capability)
+        actor = Trabajador(
+            codigo="TRB-CAPTURISTA-01", nombres="Capturista", apellidos="Prueba",
+            nombre_corto="Capturista", activo=True,
+        )
+        actor.roles.append(count_role)
+        db.session.add(actor)
+        db.session.commit()
+        return actor.id
+
+
 def call(actor_id, method, path, data=None, operation=None):
     return dispatch(db.session, actor_id, method, path, data or {}, operation or uuid.uuid4())
 
@@ -485,9 +507,9 @@ def test_revision_approval_post_mixed_scope_denial_and_idempotent_replay(app, re
         _coverage_closes(requester, ["Tapa"], [OTHER_ZONE, "Z-ALMACEN-LLANTAS-3P", "Z-ALMACEN-ARMADO-4P", "Z-CUARTO-BALDES-3P"], prefix="approve-cover")
         detail = vista_revision_sesion(db.session, approver, opened["id"])
         body = {"version_revision": detail["version_revision"], "codigos": [missing], "motivo": "Faltante validado", "cobertura": True, "movimientos_revisados": True, "busqueda": True}
-        with pytest.raises(ScmServiceError) as error:
-            call(requester, "POST", f"/revision/sesiones/{opened['id']}/aprobar", body)
-        assert error.value.code == "APPROVER_MUST_DIFFER"
+        same_account_detail = vista_revision_sesion(db.session, requester, opened["id"])
+        assert same_account_detail["puede_aprobar"] is True
+        assert same_account_detail["motivo_bloqueo"] is None
         with pytest.raises(ScmServiceError) as error:
             call(approver, "POST", f"/revision/sesiones/{opened['id']}/aprobar", {**body, "codigos": []})
         assert error.value.code in {"REVISION_SCOPE_CHANGED", "REVIEW_BLOCKED"}
@@ -504,6 +526,79 @@ def test_revision_approval_post_mixed_scope_denial_and_idempotent_replay(app, re
             assert error.value.code == "REVISION_NOT_REQUESTED"
         finally:
             os.environ.pop("SCM_MESA_INVENTARIO_HABILITADO", None)
+
+
+def test_revision_same_authorized_account_can_approve_own_count_and_keeps_audit_actor(app, review_actors, monkeypatch):
+    requester, _approver = review_actors
+    monkeypatch.setenv("SCM_MESA_INVENTARIO_HABILITADO", "1")
+    with app.app_context():
+        opened, _ = call(requester, "POST", "/sesiones", {
+            "nombre": "Autoaprobación autorizada", "piezas": ["Tapa"], "zona": ZONE,
+            "clave": "approve-same-account",
+        })
+        found, missing = opened["esperadas"]
+        call(requester, "POST", f"/sesiones/{opened['id']}/lecturas", {"codigo": found, "zona": ZONE})
+        closed, status = call(requester, "POST", f"/sesiones/{opened['id']}/cerrar", {
+            "marcar_no_habidas": True, "no_habidas": [missing], "cobertura": True,
+        })
+        assert status == 200 and closed["solicitud_revision"]
+        _coverage_closes(
+            requester, ["Tapa"],
+            [OTHER_ZONE, "Z-ALMACEN-LLANTAS-3P", "Z-ALMACEN-ARMADO-4P", "Z-CUARTO-BALDES-3P"],
+            prefix="approve-same-account-cover",
+        )
+        detail = vista_revision_sesion(db.session, requester, opened["id"])
+        assert detail["puede_aprobar"] is True and detail["motivo_bloqueo"] is None
+        operation = uuid.uuid4()
+        body = {
+            "version_revision": detail["version_revision"], "codigos": [missing],
+            "motivo": "Faltante validado", "cobertura": True,
+            "movimientos_revisados": True, "busqueda": True,
+        }
+        receipt, status = call(requester, "POST", f"/revision/sesiones/{opened['id']}/aprobar", body, operation)
+        assert status == 201 and len(receipt["movimientos"]) == 1
+        request = ScmMesaInventarioRevisionSolicitud.query.filter_by(sesion_id=uuid.UUID(opened["id"])).one()
+        assert request.solicitada_por_id == requester
+        assert request.aprobada_por_id == requester
+        movement = ScmMesaInventarioMovimiento.query.one()
+        assert movement.actor_id == requester and movement.revision_solicitud_id == request.id
+        replay, replay_status = call(requester, "POST", f"/revision/sesiones/{opened['id']}/aprobar", body, operation)
+        assert replay_status == 201 and replay == receipt
+
+
+def test_revision_approval_rejects_count_only_capturista(app, review_actors, capturista_actor):
+    with app.app_context():
+        before = {
+            str(saldo.id): str(saldo.cantidad_fisica_kg)
+            for saldo in ScmSaldoInventarioKg.query.all()
+        }
+        opened, _ = call(capturista_actor, "POST", "/sesiones", {
+            "nombre": "Capturista sin ajuste", "piezas": ["Tapa"], "zona": ZONE,
+            "clave": "approve-capturista-only",
+        })
+        found, missing = opened["esperadas"]
+        call(capturista_actor, "POST", f"/sesiones/{opened['id']}/lecturas", {"codigo": found, "zona": ZONE})
+        call(capturista_actor, "POST", f"/sesiones/{opened['id']}/cerrar", {
+            "marcar_no_habidas": True, "no_habidas": [missing], "cobertura": True,
+        })
+        _coverage_closes(
+            capturista_actor, ["Tapa"],
+            [OTHER_ZONE, "Z-ALMACEN-LLANTAS-3P", "Z-ALMACEN-ARMADO-4P", "Z-CUARTO-BALDES-3P"],
+            prefix="approve-capturista-cover",
+        )
+        detail = vista_revision_sesion(db.session, capturista_actor, opened["id"])
+        with pytest.raises(ScmServiceError) as error:
+            call(capturista_actor, "POST", f"/revision/sesiones/{opened['id']}/aprobar", {
+                "version_revision": detail["version_revision"], "codigos": [missing],
+            })
+        assert error.value.code == "CAPABILITY_REQUIRED"
+        request = ScmMesaInventarioRevisionSolicitud.query.filter_by(sesion_id=uuid.UUID(opened["id"])).one()
+        assert request.estado == "SOLICITADA" and request.solicitada_por_id == capturista_actor
+        assert {
+            str(saldo.id): str(saldo.cantidad_fisica_kg)
+            for saldo in ScmSaldoInventarioKg.query.all()
+        } == before
+        assert ScmMesaInventarioMovimiento.query.count() == 0
 
 
 @pytest.mark.parametrize("note", [None, ""], ids=["omitted", "empty"])
