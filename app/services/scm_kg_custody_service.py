@@ -25,6 +25,7 @@ from app.models.scm_inventory import ScmUbicacionInventario
 from app.models.scm_auditoria import ScmOperacion
 from app.services.scm_kg_receipt_service import _assert_kg_location_scope
 from app.services.scm_manga_assignment_projection import effective_work
+from app.services.scm_armado_return_limit import armado_return_limit
 from app.services.scm_service_support import (
     ScmServiceError, actor_snapshot, expected_version, load_actor,
     acquire_kg_productive_write_lock, reject_unknown_fields, required_text,
@@ -1370,8 +1371,17 @@ def capture_kg_measurement(session, *, actor_id, station_id, unit_id, operation_
     if current_retiro_id is not None:
         measured_query = measured_query.where(ScmMedicionUnidadKg.retiro_id == current_retiro_id)
     measured_total = session.scalar(measured_query) or 0
-    if delivered and Decimal(measured_total) + net > delivered:
-        raise ScmServiceError("KG_RETURN_EXCEEDS_DELIVERY", "La medición excede el NET entregado.", status_code=409)
+    return_max = armado_return_limit(delivered) if delivered else None
+    if return_max is not None and Decimal(measured_total) + net > return_max:
+        raise ScmServiceError(
+            "KG_RETURN_EXCEEDS_DELIVERY",
+            f"El retorno acumulado supera los {return_max:.3f} kg permitidos (incluye 100 g de margen).",
+            status_code=409,
+            details={
+                "max_kg": f"{return_max:.3f}",
+                "measured_kg": f"{Decimal(measured_total) + net:.3f}",
+            },
+        )
     captured = snapshot.get("received_at_utc") or data.get("captured_at_utc")
     try:
         captured_at = datetime.fromisoformat(str(captured).replace("Z", "+00:00"))

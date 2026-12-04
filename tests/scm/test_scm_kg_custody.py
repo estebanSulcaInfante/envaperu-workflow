@@ -191,6 +191,171 @@ def test_kg_reserve_withdraw_measure_and_receive_keeps_return_out_of_free_stock(
         assert received_second["existencia"]["cantidad_fisica"] == "2.000"
 
 
+def test_return_measurement_accepts_one_shared_margin_of_100g_over_delivery(app):
+    """The individual Central return accepts delivery + 0.100 kg once."""
+    with app.app_context():
+        from app.services.scm_configuration import ensure_initial_scm_configuration
+
+        ensure_initial_scm_configuration()
+        ctx = _received(app)
+        actor = ctx["actor"]
+        _grant_capabilities(actor, (
+            "CALIDAD_MANGA_LIBERAR", "PICKING_PREPARAR", "PICKING_DESPACHAR",
+            "RETORNO_RECIBIR", "ABASTECIMIENTO_DEVOLVER", "ALMACEN_CONFIG_ADMINISTRAR",
+        ))
+        released = decide_manga_quality(
+            db.session, actor_id=actor.id, existence_id=ctx["existence"].id,
+            operation_id=uuid4(), data={"decision": "LIBERADA", "motivo": "Conforme", "version": ctx["existence"].version},
+        )
+        unit = db.session.get(ScmUnidadFisicaKg, UUID(released["existencia"]["unidad_fisica_kg_id"]))
+        configured = configure_kg_measurement_context(
+            db.session, actor_id=actor.id, unit_id=unit.id, operation_id=uuid4(),
+            data={"version": unit.version, "modo_lectura": "NET_DIRECTO"},
+        )
+        reserved = reserve_kg_unit(
+            db.session, actor_id=actor.id, unit_id=unit.id, operation_id=uuid4(),
+            data={"version": configured["unit"]["version"], "documento_destino_tipo": "OA", "documento_destino_id": "OA-MARGIN-1"},
+        )
+        withdrawn = withdraw_kg_unit(
+            db.session, actor_id=actor.id, unit_id=unit.id, operation_id=uuid4(),
+            data={"version": reserved["unit"]["version"]},
+        )
+        assert withdrawn["retiro"]["kg_entregado"] == "12.000"
+        resolved = resolve_kg_return(db.session, actor_id=actor.id, code=unit.codigo)
+        acknowledge_kg_label(
+            db.session, actor_id=actor.id, station_id="RETORNO-MARGIN", unit_id=unit.id,
+            label_id=resolved["label"]["public_id"], operation_id=uuid4(),
+            data={"estado": "IMPRESA", "payload_hash": resolved["label"]["payload_hash"], "job_id": "JOB-MARGIN-1"},
+        )
+        measured = capture_kg_measurement(
+            db.session, actor_id=actor.id, station_id="RETORNO-MARGIN", unit_id=unit.id,
+            operation_id=uuid4(),
+            data={"version": unit.version, "reading_id": "MARGIN-READ-1", "label_id": resolved["label"]["public_id"], "expected_unit_source_nonce": resolved["expected_unit_source_nonce"]},
+            snapshot={"source": "SERIAL", "reading_id": "MARGIN-READ-1", "received_at_utc": "2026-12-04T20:00:00+00:00", "peso_kg": "12.100", "stable": True},
+        )
+        assert measured["measurement"]["neto_kg"] == "12.100"
+        received = receive_kg_return(
+            db.session, actor_id=actor.id, unit_id=unit.id, operation_id=uuid4(),
+            data={"version": measured["unit"]["version"], "measurement_id": measured["measurement"]["id"], "ubicacion_codigo": ctx["location"]},
+        )
+        assert received["existencia"]["cantidad_fisica"] == "12.100"
+        assert Decimal(unit.saldo.cantidad_fisica_kg) == Decimal("12.100")
+
+
+def test_return_measurement_rejects_margin_over_100g_without_negative_stock(app):
+    """The shared margin is bounded; 0.101 kg above delivery still conflicts."""
+    with app.app_context():
+        from app.services.scm_configuration import ensure_initial_scm_configuration
+
+        ensure_initial_scm_configuration()
+        ctx = _received(app)
+        actor = ctx["actor"]
+        _grant_capabilities(actor, (
+            "CALIDAD_MANGA_LIBERAR", "PICKING_PREPARAR", "PICKING_DESPACHAR",
+            "RETORNO_RECIBIR", "ABASTECIMIENTO_DEVOLVER", "ALMACEN_CONFIG_ADMINISTRAR",
+        ))
+        released = decide_manga_quality(
+            db.session, actor_id=actor.id, existence_id=ctx["existence"].id,
+            operation_id=uuid4(), data={"decision": "LIBERADA", "motivo": "Conforme", "version": ctx["existence"].version},
+        )
+        unit = db.session.get(ScmUnidadFisicaKg, UUID(released["existencia"]["unidad_fisica_kg_id"]))
+        configured = configure_kg_measurement_context(
+            db.session, actor_id=actor.id, unit_id=unit.id, operation_id=uuid4(),
+            data={"version": unit.version, "modo_lectura": "NET_DIRECTO"},
+        )
+        reserved = reserve_kg_unit(
+            db.session, actor_id=actor.id, unit_id=unit.id, operation_id=uuid4(),
+            data={"version": configured["unit"]["version"], "documento_destino_tipo": "OA", "documento_destino_id": "OA-MARGIN-2"},
+        )
+        withdraw_kg_unit(
+            db.session, actor_id=actor.id, unit_id=unit.id, operation_id=uuid4(),
+            data={"version": reserved["unit"]["version"]},
+        )
+        resolved = resolve_kg_return(db.session, actor_id=actor.id, code=unit.codigo)
+        acknowledge_kg_label(
+            db.session, actor_id=actor.id, station_id="RETORNO-MARGIN-OVER", unit_id=unit.id,
+            label_id=resolved["label"]["public_id"], operation_id=uuid4(),
+            data={"estado": "IMPRESA", "payload_hash": resolved["label"]["payload_hash"], "job_id": "JOB-MARGIN-2"},
+        )
+        with pytest.raises(ScmServiceError) as error:
+            capture_kg_measurement(
+                db.session, actor_id=actor.id, station_id="RETORNO-MARGIN-OVER", unit_id=unit.id,
+                operation_id=uuid4(),
+                data={"version": unit.version, "reading_id": "MARGIN-READ-2", "label_id": resolved["label"]["public_id"], "expected_unit_source_nonce": resolved["expected_unit_source_nonce"]},
+                snapshot={"source": "SERIAL", "reading_id": "MARGIN-READ-2", "received_at_utc": "2026-12-04T20:05:00+00:00", "peso_kg": "12.101", "stable": True},
+            )
+        assert error.value.code == "KG_RETURN_EXCEEDS_DELIVERY"
+        assert "12.100 kg permitidos" in str(error.value)
+        assert "incluye 100 g de margen" in str(error.value)
+        assert ScmMedicionUnidadKg.query.count() == 0
+
+
+def test_split_return_measurements_share_one_100g_margin_across_children(app):
+    """A split delivery cannot multiply the 100 g margin per child."""
+    with app.app_context():
+        from app.services.scm_configuration import ensure_initial_scm_configuration
+
+        ensure_initial_scm_configuration()
+        ctx = _received(app)
+        actor = ctx["actor"]
+        _grant_capabilities(actor, (
+            "CALIDAD_MANGA_LIBERAR", "PICKING_PREPARAR", "PICKING_DESPACHAR",
+            "UNIDAD_LOGISTICA_FRACCIONAR", "RETORNO_RECIBIR", "ABASTECIMIENTO_DEVOLVER",
+            "ALMACEN_CONFIG_ADMINISTRAR",
+        ))
+        released = decide_manga_quality(
+            db.session, actor_id=actor.id, existence_id=ctx["existence"].id,
+            operation_id=uuid4(), data={"decision": "LIBERADA", "motivo": "Conforme", "version": ctx["existence"].version},
+        )
+        root = db.session.get(ScmUnidadFisicaKg, UUID(released["existencia"]["unidad_fisica_kg_id"]))
+        configured = configure_kg_measurement_context(
+            db.session, actor_id=actor.id, unit_id=root.id, operation_id=uuid4(),
+            data={"version": root.version, "modo_lectura": "NET_DIRECTO"},
+        )
+        reserved = reserve_kg_unit(
+            db.session, actor_id=actor.id, unit_id=root.id, operation_id=uuid4(),
+            data={"version": configured["unit"]["version"], "documento_destino_tipo": "OA", "documento_destino_id": "OA-MARGIN-SPLIT"},
+        )
+        withdrawn = withdraw_kg_unit(
+            db.session, actor_id=actor.id, unit_id=root.id, operation_id=uuid4(),
+            data={"version": reserved["unit"]["version"]},
+        )
+        division = divide_kg_unit(
+            db.session, actor_id=actor.id, retiro_id=UUID(withdrawn["retiro"]["id"]), operation_id=uuid4(),
+            data={"version": root.version, "partes": [{"intencion": "RETORNO"}, {"intencion": "RETORNO"}]},
+        )
+        children = [db.session.get(ScmUnidadFisicaKg, UUID(item["unidad"]["id"])) for item in division["division"]["partes"]]
+        for index, child in enumerate(children, 1):
+            configured_child = configure_kg_measurement_context(
+                db.session, actor_id=actor.id, unit_id=child.id, operation_id=uuid4(),
+                data={"version": child.version, "modo_lectura": "NET_DIRECTO"},
+            )
+            resolved = resolve_kg_return(db.session, actor_id=actor.id, code=child.codigo)
+            acknowledge_kg_label(
+                db.session, actor_id=actor.id, station_id="RETORNO-MARGIN-SPLIT", unit_id=child.id,
+                label_id=resolved["label"]["public_id"], operation_id=uuid4(),
+                data={"estado": "IMPRESA", "payload_hash": resolved["label"]["payload_hash"], "job_id": f"JOB-MARGIN-SPLIT-{index}"},
+            )
+            if index == 2:
+                with pytest.raises(ScmServiceError) as over:
+                    capture_kg_measurement(
+                        db.session, actor_id=actor.id, station_id="RETORNO-MARGIN-SPLIT", unit_id=child.id,
+                        operation_id=uuid4(),
+                        data={"version": configured_child["unit"]["version"], "reading_id": "MARGIN-SPLIT-READ-2-OVER", "label_id": resolved["label"]["public_id"], "expected_unit_source_nonce": resolved["expected_unit_source_nonce"]},
+                        snapshot={"source": "SERIAL", "reading_id": "MARGIN-SPLIT-READ-2-OVER", "received_at_utc": "2026-12-04T20:12:00+00:00", "peso_kg": "6.051", "stable": True},
+                    )
+                assert over.value.code == "KG_RETURN_EXCEEDS_DELIVERY"
+                assert "12.100 kg permitidos" in str(over.value)
+            measured = capture_kg_measurement(
+                db.session, actor_id=actor.id, station_id="RETORNO-MARGIN-SPLIT", unit_id=child.id,
+                operation_id=uuid4(),
+                data={"version": configured_child["unit"]["version"], "reading_id": f"MARGIN-SPLIT-READ-{index}", "label_id": resolved["label"]["public_id"], "expected_unit_source_nonce": resolved["expected_unit_source_nonce"]},
+                snapshot={"source": "SERIAL", "reading_id": f"MARGIN-SPLIT-READ-{index}", "received_at_utc": f"2026-12-04T20:1{index}:00+00:00", "peso_kg": "6.050", "stable": True},
+            )
+            assert measured["measurement"]["neto_kg"] == "6.050"
+        assert ScmMedicionUnidadKg.query.count() == 2
+
+
 def test_releasing_production_reservation_restores_production_availability(app):
     with app.app_context():
         from app.services.scm_configuration import ensure_initial_scm_configuration

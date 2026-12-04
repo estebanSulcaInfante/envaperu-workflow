@@ -48,6 +48,7 @@ from app.services.scm_service_support import (
     load_actor,
 )
 from app.services.scm_mesa_label_service import compact_qr_public_id, compact_qr_value, unit_qr_value
+from app.services.scm_armado_return_limit import armado_return_limit
 
 
 
@@ -757,9 +758,14 @@ def _receive(session, actor_id, station_id, data, operation_id):
     if session.scalar(select(ScmMesaRetornoRecibo.id).where(ScmMesaRetornoRecibo.captura_token == token)) is not None:
         raise ScmServiceError("CAPTURE_ALREADY_USED", "La captura ya fue usada por un retorno.", status_code=409)
     max_pending = sum((Decimal(origin.neto_retirado_kg) for origin in union.origenes), Decimal("0"))
-    if net > max_pending:
-        raise ScmServiceError("RETURN_EXCEEDS_PENDING", "El NET excede el máximo pendiente de los orígenes.", status_code=409,
-                              details={"max_kg": f"{max_pending:.3f}", "net_kg": f"{net:.3f}"})
+    return_max = armado_return_limit(max_pending)
+    if net > return_max:
+        raise ScmServiceError(
+            "RETURN_EXCEEDS_PENDING",
+            f"El retorno supera los {return_max:.3f} kg permitidos (incluye 100 g de margen).",
+            status_code=409,
+            details={"max_kg": f"{return_max:.3f}", "net_kg": f"{net:.3f}"},
+        )
     unit = session.scalar(select(ScmUnidadFisicaKg).where(ScmUnidadFisicaKg.id == union.unidad_fisica_id).with_for_update())
     location_code = "PRODUCCION_KG"
     location = session.scalar(select(ScmUbicacionInventario).where(

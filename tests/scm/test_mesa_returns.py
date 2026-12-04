@@ -392,6 +392,160 @@ def test_http_union_and_receive_state_use_distinct_operation_keys_and_receipt_ti
         assert receipt.created_at != union.created_at
 
 
+def test_union_return_uses_one_shared_100g_margin_over_all_origins(app):
+    """A union gets 0.100 kg once over the sum of its Armado deliveries."""
+    from uuid import uuid4
+
+    from app import db
+    from app.models.estacion_pesaje import EstacionPesaje
+    from app.models.scm_articulos import ScmArticulo
+    from app.models.scm_auditoria import ScmOperacion
+    from app.models.scm_catalogos import ScmCapacidad
+    from app.models.scm_inventory import ScmUbicacionInventario
+    from app.models.scm_inventory_kg import (
+        ScmReservaUnidadKg, ScmRetiroArmadoKg, ScmRetiroArmadoKgItem,
+        ScmSaldoInventarioKg, ScmUnidadFisicaKg,
+    )
+    from app.models.scm_inventory_operations import ScmAlmacen, ScmAlmacenTrabajador
+    from app.models.trabajador import RolOperativo, Trabajador
+    from app.services.scm_mesa_returns import dispatch
+
+    with app.app_context():
+        capability = ScmCapacidad(codigo="RETORNO_RECIBIR", nombre="Retorno Mesa")
+        role = RolOperativo(codigo=f"MESA-MARGIN-{uuid4().hex[:8]}", nombre="Mesa")
+        role.capacidades.append(capability)
+        actor = Trabajador(codigo="ESTACION-2", nombres="Mesa", apellidos="Margen", activo=True)
+        actor.roles.append(role)
+        article = ScmArticulo(codigo=f"PC-MARGIN-{uuid4().hex[:8]}".upper(), nombre="Pieza unión margen", clase="PIEZA_COLOR", unidad_inventario="KG")
+        warehouse = ScmAlmacen(codigo=f"WH-MARGIN-{uuid4().hex[:8]}".upper(), nombre="Produccion margen", tipo="PIEZAS_WIP")
+        location = ScmUbicacionInventario(codigo="PRODUCCION_KG", nombre="Produccion KG", almacen=warehouse, tipo="POSICION")
+        station = EstacionPesaje(station_id="ESTACION-2", codigo="MESA-MARGIN", nombre="Mesa margen", ubicacion="Mesa", token_hash="margin")
+        db.session.add_all([capability, role, actor, article, warehouse, location, station])
+        db.session.flush()
+        db.session.add(ScmAlmacenTrabajador(almacen_id=warehouse.id, trabajador_id=actor.id, clases_articulo_json=["PIEZA_COLOR"], asignado_por_id=actor.id))
+        units = []
+        for index in (1, 2):
+            unit = ScmUnidadFisicaKg(
+                public_id=uuid4(), codigo=f"MARGIN-SOURCE-{index}", articulo_scm_id=article.id,
+                estado="ACTIVA", estado_logistico="RETIRADA_ARMADO", estado_calidad="SIN_CONTROL",
+                kg_entregado="2.000", almacen_responsable_id=warehouse.id,
+            )
+            db.session.add(unit)
+            db.session.flush()
+            unit.unidad_raiz_id = unit.id
+            withdrawal_op = ScmOperacion(operation_id=uuid4(), endpoint=f"margin-fixture-{index}", actor_id=actor.id, request_sha256=str(index) * 64, response_json={}, estado_http=201)
+            db.session.add(withdrawal_op)
+            db.session.flush()
+            withdrawal = ScmRetiroArmadoKg(codigo=f"MARGIN-RET-{index}", actor_id=actor.id, almacen_responsable_id=warehouse.id, operation_id=withdrawal_op.operation_id)
+            db.session.add(withdrawal)
+            db.session.flush()
+            reservation = ScmReservaUnidadKg(unidad_id=unit.id, cantidad_snapshot_kg="2.000", estado="RETIRADA", actor_id=actor.id, operation_id=withdrawal_op.operation_id)
+            db.session.add(reservation)
+            db.session.flush()
+            db.session.add(ScmRetiroArmadoKgItem(retiro_id=withdrawal.id, unidad_id=unit.id, reserva_id=reservation.id, neto_entregado_kg="2.000"))
+            units.append(unit)
+        db.session.commit()
+
+        pending, status = dispatch(
+            db.session, actor.id, station.station_id, "/unions",
+            {"origenes": [units[0].codigo, units[1].codigo]}, uuid4(),
+        )
+        assert status == 201
+        with pytest.raises(ScmServiceError) as over:
+            dispatch(
+                db.session, actor.id, station.station_id, "/receive",
+                {"codigo": pending["codigo"], "captura": {"token": "margin-over", "codigo": pending["codigo"], "kg": "4.101", "base": "NT", "captured_at": "2026-12-04T20:00:00Z"}},
+                uuid4(),
+            )
+        assert over.value.code == "RETURN_EXCEEDS_PENDING"
+        assert "4.100 kg permitidos" in str(over.value)
+        assert "incluye 100 g de margen" in str(over.value)
+        assert ScmSaldoInventarioKg.query.count() == 0
+
+        received, status = dispatch(
+            db.session, actor.id, station.station_id, "/receive",
+            {"codigo": pending["codigo"], "captura": {"token": "margin-valid", "codigo": pending["codigo"], "kg": "4.100", "base": "NT", "captured_at": "2026-12-04T20:01:00Z"}},
+            uuid4(),
+        )
+        assert status == 201
+        assert received["net_kg"] == "4.100"
+        from decimal import Decimal
+        assert ScmSaldoInventarioKg.query.one().cantidad_fisica_kg == Decimal("4.100")
+
+
+def test_simple_mesa_return_uses_margin_and_replays_without_duplicate_entry(app):
+    """The Estación 2 simple-return path shares the same 100 g boundary."""
+    from decimal import Decimal
+    from uuid import uuid4
+
+    from app import db
+    from app.models.estacion_pesaje import EstacionPesaje
+    from app.models.scm_articulos import ScmArticulo
+    from app.models.scm_auditoria import ScmOperacion
+    from app.models.scm_catalogos import ScmCapacidad
+    from app.models.scm_inventory import ScmUbicacionInventario
+    from app.models.scm_inventory_kg import (
+        ScmReservaUnidadKg, ScmRetiroArmadoKg, ScmRetiroArmadoKgItem,
+        ScmSaldoInventarioKg, ScmUnidadFisicaKg,
+    )
+    from app.models.scm_inventory_operations import ScmAlmacen, ScmAlmacenTrabajador
+    from app.models.scm_mesa_returns import ScmMesaRetornoRecibo
+    from app.models.trabajador import RolOperativo, Trabajador
+    from app.services.scm_mesa_returns import dispatch
+
+    with app.app_context():
+        capability = ScmCapacidad(codigo="RETORNO_RECIBIR", nombre="Retorno Mesa")
+        role = RolOperativo(codigo=f"MESA-SIMPLE-{uuid4().hex[:8]}", nombre="Mesa")
+        role.capacidades.append(capability)
+        actor = Trabajador(codigo="ESTACION-2", nombres="Mesa", apellidos="Simple", activo=True)
+        actor.roles.append(role)
+        article = ScmArticulo(codigo=f"PC-SIMPLE-{uuid4().hex[:8]}".upper(), nombre="Pieza simple margen", clase="PIEZA_COLOR", unidad_inventario="KG")
+        warehouse = ScmAlmacen(codigo=f"WH-SIMPLE-{uuid4().hex[:8]}".upper(), nombre="Produccion simple", tipo="PIEZAS_WIP")
+        location = ScmUbicacionInventario(codigo="PRODUCCION_KG", nombre="Produccion KG", almacen=warehouse, tipo="POSICION")
+        station = EstacionPesaje(station_id="ESTACION-2", codigo="MESA-SIMPLE", nombre="Mesa simple", ubicacion="Mesa", token_hash="simple")
+        db.session.add_all([capability, role, actor, article, warehouse, location, station])
+        db.session.flush()
+        db.session.add(ScmAlmacenTrabajador(almacen_id=warehouse.id, trabajador_id=actor.id, clases_articulo_json=["PIEZA_COLOR"], asignado_por_id=actor.id))
+        unit = ScmUnidadFisicaKg(
+            public_id=uuid4(), codigo="SIMPLE-MARGIN-SOURCE", articulo_scm_id=article.id,
+            estado="ACTIVA", estado_logistico="RETIRADA_ARMADO", estado_calidad="SIN_CONTROL",
+            kg_entregado="5.000", almacen_responsable_id=warehouse.id,
+        )
+        db.session.add(unit)
+        db.session.flush()
+        unit.unidad_raiz_id = unit.id
+        withdrawal_op = ScmOperacion(operation_id=uuid4(), endpoint="simple-margin-fixture", actor_id=actor.id, request_sha256="s" * 64, response_json={}, estado_http=201)
+        db.session.add(withdrawal_op)
+        db.session.flush()
+        withdrawal = ScmRetiroArmadoKg(codigo="SIMPLE-MARGIN-RET", actor_id=actor.id, almacen_responsable_id=warehouse.id, operation_id=withdrawal_op.operation_id)
+        db.session.add(withdrawal)
+        db.session.flush()
+        reservation = ScmReservaUnidadKg(unidad_id=unit.id, cantidad_snapshot_kg="5.000", estado="RETIRADA", actor_id=actor.id, operation_id=withdrawal_op.operation_id)
+        db.session.add(reservation)
+        db.session.flush()
+        db.session.add(ScmRetiroArmadoKgItem(retiro_id=withdrawal.id, unidad_id=unit.id, reserva_id=reservation.id, neto_entregado_kg="5.000"))
+        db.session.commit()
+
+        with pytest.raises(ScmServiceError) as over:
+            dispatch(
+                db.session, actor.id, station.station_id, "/receive",
+                {"codigo": unit.codigo, "captura": {"token": "simple-over", "codigo": unit.codigo, "kg": "5.101", "base": "NT", "captured_at": "2026-12-04T20:10:00Z"}},
+                uuid4(),
+            )
+        assert over.value.code == "RETURN_EXCEEDS_PENDING"
+        assert "5.100 kg permitidos" in str(over.value)
+        assert ScmSaldoInventarioKg.query.count() == 0
+
+        operation_id = uuid4()
+        payload = {"codigo": unit.codigo, "captura": {"token": "simple-valid", "codigo": unit.codigo, "kg": "5.100", "base": "NT", "captured_at": "2026-12-04T20:11:00Z"}}
+        received, status = dispatch(db.session, actor.id, station.station_id, "/receive", payload, operation_id)
+        replay, replay_status = dispatch(db.session, actor.id, station.station_id, "/receive", payload, operation_id)
+        assert status == replay_status == 201
+        assert replay == received
+        assert ScmSaldoInventarioKg.query.one().cantidad_fisica_kg == Decimal("5.100")
+        assert ScmMesaRetornoRecibo.query.count() == 1
+
+
 def test_confirmed_receive_operation_replays_even_after_source_state_changes(app):
     from uuid import uuid4
 
