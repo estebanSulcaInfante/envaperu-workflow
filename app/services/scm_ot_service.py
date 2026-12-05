@@ -6498,8 +6498,14 @@ def generate_prelabels(
                 "La primera manga debe coincidir con la ruta y no repetirse.",
                 status_code=422,
             )
+        # Lock identities in database order before checking their current
+        # label. Two overlapping requests therefore serialize on the same
+        # manga rows and cannot both reserve a new active label.
         mangas = session.scalars(
-            select(ScmManga).where(ScmManga.public_id.in_(ids))
+            select(ScmManga)
+            .where(ScmManga.public_id.in_(ids))
+            .order_by(ScmManga.id)
+            .with_for_update()
         ).all()
         by_id = {manga.public_id: manga for manga in mangas}
         if len(by_id) != len(ids):
@@ -6519,12 +6525,31 @@ def generate_prelabels(
                 "Todas las mangas deben pertenecer al mismo trabajo de color.",
                 status_code=422,
             )
+        current_labels = session.scalars(
+            select(ScmEtiquetaManga)
+            .where(
+                ScmEtiquetaManga.manga_id.in_([item.id for item in ordered]),
+                ScmEtiquetaManga.estado.in_(
+                    (
+                        "GENERADA",
+                        "IMPRESA",
+                        "FALLIDA_SIN_EMISION",
+                        "EMISION_INCIERTA",
+                    )
+                ),
+            )
+            .order_by(
+                ScmEtiquetaManga.manga_id,
+                ScmEtiquetaManga.version.desc(),
+                ScmEtiquetaManga.id.desc(),
+            )
+        ).all()
+        active_by_manga = {}
+        for current in current_labels:
+            active_by_manga.setdefault(current.manga_id, current)
         labels = []
         for manga in ordered:
-            active = next((
-                item for item in reversed(manga.etiquetas)
-                if item.estado in ("GENERADA", "IMPRESA", "EMISION_INCIERTA")
-            ), None)
+            active = active_by_manga.get(manga.id)
             if active is not None:
                 raise ScmServiceError(
                     "LABEL_ALREADY_EMITTED",
@@ -6869,7 +6894,7 @@ def _serialize_print_job(job):
         label for label in job.etiquetas
         if _is_actionable_print_label(label)
     ]
-    return {
+    response = {
         "print_job_id": str(job.public_id),
         "status": _print_job_status(job),
         "estado": job.estado,
@@ -6882,6 +6907,29 @@ def _serialize_print_job(job):
         ),
         "labels": [_serialize_label(label) for label in printable],
     }
+    # Multi-manga PREPESAJE jobs are consumed in 2-up rows by the newer
+    # weighing station. Keep the complete batch available so a partial retry
+    # does not lose rows that already reached the printer.
+    all_labels = list(job.etiquetas)
+    if _is_prelabel_batch_job(job):
+        batch = []
+        for label in all_labels:
+            serialized = _serialize_label(label)
+            if (
+                label.manga is not None
+                and label.manga.estado == "ANULADA"
+            ):
+                serialized["estado"] = "INVALIDADA"
+            batch.append(serialized)
+        response["prelabel_batch"] = batch
+    return response
+
+
+def _is_prelabel_batch_job(job):
+    labels = list(job.etiquetas)
+    return len(labels) > 2 and all(
+        label.tipo == "PREPESAJE" for label in labels
+    )
 
 
 def _ensure_print_job_has_printable_manga(job, *, allow_no_actionable=False):
@@ -6891,9 +6939,12 @@ def _ensure_print_job_has_printable_manga(job, *, allow_no_actionable=False):
     ]
     if printable:
         return
-    if allow_no_actionable and any(
-        label.manga is not None and label.manga.estado != "ANULADA"
-        for label in job.etiquetas
+    if allow_no_actionable and (
+        _is_prelabel_batch_job(job)
+        or any(
+            label.manga is not None and label.manga.estado != "ANULADA"
+            for label in job.etiquetas
+        )
     ):
         return
     if any(
@@ -7172,7 +7223,9 @@ def get_station_print_job(session, *, station_id, print_job_id):
             "El trabajo pertenece a otra estacion.",
             status_code=403,
         )
-    _ensure_print_job_has_printable_manga(job)
+    _ensure_print_job_has_printable_manga(
+        job, allow_no_actionable=_is_prelabel_batch_job(job)
+    )
     return _serialize_print_job(job)
 
 
@@ -7327,13 +7380,34 @@ def acknowledge_station_print_job(
                 manga.version += 1
         else:
             label.printed_at = None
+    is_prelabel_batch = len(locked_labels) > 2 and all(
+        label.tipo == "PREPESAJE" for label in locked_labels
+    )
     states = {
         label.estado for label in locked_labels
         if label.manga is not None and label.manga.estado != "ANULADA"
     }
     job.station_id = station_id
     job.processed_at = utc_now()
-    if states == {"IMPRESA"}:
+    if is_prelabel_batch:
+        active_labels = [
+            label for label in locked_labels
+            if label.manga is not None and label.manga.estado != "ANULADA"
+        ]
+        pending = any(_is_actionable_print_label(label) for label in active_labels)
+        uncertain = any(
+            label.estado == "EMISION_INCIERTA" for label in active_labels
+        )
+        if not pending and not uncertain:
+            # INVALIDADA labels (including an annulled manga's effective
+            # state) are terminal for a bulk job. Remaining printed rows may
+            # therefore complete the original batch safely.
+            job.estado = "PROCESADO"
+        elif any(label.estado == "IMPRESA" for label in active_labels):
+            job.estado = "PARCIAL"
+        else:
+            job.estado = "FALLIDO"
+    elif states == {"IMPRESA"}:
         job.estado = "PROCESADO"
     elif "IMPRESA" in states:
         job.estado = "PARCIAL"
