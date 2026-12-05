@@ -3,7 +3,7 @@ from uuid import UUID, uuid4
 import pytest
 
 from app.extensions import db
-from app.models.scm_ot import ScmEtiquetaManga, ScmTrabajoImpresionManga
+from app.models.scm_ot import ScmEtiquetaManga, ScmManga, ScmTrabajoImpresionManga
 from app.models.estacion_pesaje import EstacionPesaje
 from app.services.scm_ot_service import generate_prelabels
 from app.services.scm_ot_service import (
@@ -219,4 +219,36 @@ def test_failed_without_emission_keeps_label_reservable_for_retry(app):
                 operation_id=uuid4(),
                 data={},
             )
-        assert duplicate.value.code == "LABEL_ALREADY_EMITTED"
+        assert duplicate.value.code == "INVALID_MANGA_STATE"
+        assert ScmEtiquetaManga.query.count() == 1
+
+
+def test_prelabel_batch_rejects_ineligible_manga_and_rolls_back(app):
+    with app.app_context():
+        creator, _approver, _order, _run, _output, _line, _header, created = (
+            _seed_aggregate_color_work(quantity=700)
+        )
+        selected = [item["public_id"] for item in created["mangas"][:7]]
+        ineligible = ScmManga.query.filter_by(
+            public_id=UUID(selected[-1])
+        ).one()
+        ineligible.estado = "PESADA"
+        db.session.commit()
+        with pytest.raises(ScmServiceError) as state_error:
+            generate_prelabels(
+                db.session,
+                actor_id=creator.id,
+                manga_id=UUID(selected[0]),
+                operation_id=uuid4(),
+                data={"manga_ids": selected},
+            )
+        assert state_error.value.code == "INVALID_MANGA_STATE"
+        assert ScmTrabajoImpresionManga.query.count() == 0
+        assert ScmEtiquetaManga.query.count() == 0
+        assert ineligible.estado == "PESADA"
+        assert all(
+            item.estado == "PLANIFICADA"
+            for item in ScmManga.query.filter(
+                ScmManga.public_id.in_([UUID(value) for value in selected[:-1]])
+            ).all()
+        )

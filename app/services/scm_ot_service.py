@@ -6525,18 +6525,27 @@ def generate_prelabels(
                 "Todas las mangas deben pertenecer al mismo trabajo de color.",
                 status_code=422,
             )
+        ineligible = [
+            manga for manga in ordered if manga.estado != "PLANIFICADA"
+        ]
+        if ineligible:
+            raise ScmServiceError(
+                "INVALID_MANGA_STATE",
+                "Solo las mangas planificadas pueden recibir una preetiqueta.",
+                status_code=409,
+                details={"mangas": [
+                    {
+                        "manga_id": str(manga.public_id),
+                        "codigo": manga.codigo,
+                        "estado": manga.estado,
+                    }
+                    for manga in ineligible
+                ]},
+            )
         current_labels = session.scalars(
             select(ScmEtiquetaManga)
             .where(
                 ScmEtiquetaManga.manga_id.in_([item.id for item in ordered]),
-                ScmEtiquetaManga.estado.in_(
-                    (
-                        "GENERADA",
-                        "IMPRESA",
-                        "FALLIDA_SIN_EMISION",
-                        "EMISION_INCIERTA",
-                    )
-                ),
             )
             .order_by(
                 ScmEtiquetaManga.manga_id,
@@ -6545,8 +6554,19 @@ def generate_prelabels(
             )
         ).all()
         active_by_manga = {}
+        max_version_by_manga = {}
         for current in current_labels:
-            active_by_manga.setdefault(current.manga_id, current)
+            max_version_by_manga[current.manga_id] = max(
+                current.version,
+                max_version_by_manga.get(current.manga_id, 0),
+            )
+            if current.estado in (
+                "GENERADA",
+                "IMPRESA",
+                "FALLIDA_SIN_EMISION",
+                "EMISION_INCIERTA",
+            ):
+                active_by_manga.setdefault(current.manga_id, current)
         labels = []
         for manga in ordered:
             active = active_by_manga.get(manga.id)
@@ -6557,9 +6577,7 @@ def generate_prelabels(
                     status_code=409,
                     details={"manga_id": str(manga.public_id)},
                 )
-            version = max(
-                (item.version for item in manga.etiquetas), default=0
-            ) + 1
+            version = max_version_by_manga.get(manga.id, 0) + 1
             label_id = uuid.uuid4()
             payload = _label_payload(manga, label_id, version)
             labels.append((manga, label_id, version, payload))
