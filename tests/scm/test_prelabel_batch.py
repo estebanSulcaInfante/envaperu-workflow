@@ -13,7 +13,7 @@ from app.services.scm_ot_service import (
     list_station_print_jobs,
 )
 from app.services.scm_service_support import ScmServiceError
-from tests.scm.test_scm_ot_service import _seed_aggregate_color_work
+from test_scm_ot_service import _seed_aggregate_color_work
 
 
 def test_prelabels_accepts_seven_mangas_in_stable_order_and_replays(app):
