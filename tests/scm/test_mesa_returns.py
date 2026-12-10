@@ -634,7 +634,144 @@ def test_vista_state_lists_two_pending_unions_with_aliases(app):
         assert len(state["units"]) == 2
         assert {item["code"] for item in state["units"]} == {"RET-P-1", "RET-P-2"}
         assert all(item["status"] == "pending" and item["aliases"] == [item["code"]] for item in state["units"])
+        assert all("label_id" not in item for item in state["units"])
+        assert all("aliases" not in item and "label_id" not in item for item in state["pending_unions"])
         assert all(item["color_hex"] is None for item in state["units"])
+
+
+def test_vista_state_consulted_filters_to_related_unit_without_materializing_catalog(app):
+    from uuid import uuid4
+
+    from app import db
+    from app.models.scm_articulos import ScmArticulo
+    from app.models.scm_auditoria import ScmOperacion
+    from app.models.scm_inventory_kg import ScmUnidadFisicaKg
+    from app.models.scm_mesa_returns import ScmMesaRetornoUnion
+    from app.services.scm_mesa_returns import vista_state
+
+    with app.app_context():
+        actor = _state_actor(db, uuid4)
+        article = ScmArticulo(
+            codigo=f"PC-{uuid4().hex[:8]}".upper(), nombre="Pieza consultada",
+            clase="PIEZA_COLOR", unidad_inventario="KG",
+        )
+        db.session.add(article)
+        db.session.flush()
+        for index in (1, 2):
+            unit = ScmUnidadFisicaKg(
+                public_id=uuid4(), codigo=f"RET-C-{index}", articulo_scm_id=article.id,
+                estado="ACTIVA", estado_logistico="PENDIENTE_VERIFICACION",
+                estado_calidad="SIN_CONTROL",
+            )
+            db.session.add(unit)
+            db.session.flush()
+            unit.unidad_raiz_id = unit.id
+            operation = ScmOperacion(
+                operation_id=uuid4(), endpoint=f"state-consulted-{index}", actor_id=actor.id,
+                request_sha256=(str(index) * 64), response_json=None,
+            )
+            db.session.add(operation)
+            db.session.flush()
+            db.session.add(ScmMesaRetornoUnion(
+                codigo=unit.codigo, ciclo=index, articulo_scm_id=article.id,
+                pieza_color_sku=f"SKU-{index}", color="ROJO", unidad_fisica_id=unit.id,
+                station_id="station-2", actor_id=actor.id, operation_id=operation.operation_id,
+            ))
+        db.session.commit()
+
+        before = (len(db.session.new), len(db.session.dirty), len(db.session.deleted))
+        state = vista_state(db.session, actor.id, consultado="RET-C-1")
+        after = (len(db.session.new), len(db.session.dirty), len(db.session.deleted))
+
+        assert {item["code"] for item in state["units"]} == {"RET-C-1"}
+        assert {item["code"] for item in state["pending_unions"]} == {"RET-C-1"}
+        assert state["receipts"] == []
+        assert before == after == (0, 0, 0)
+
+
+def test_vista_state_consulted_rejects_unknown_and_overlong_identity(app):
+    from uuid import uuid4
+
+    from app import db
+    from app.services.scm_mesa_returns import vista_state
+    from app.services.scm_service_support import ScmServiceError
+
+    with app.app_context():
+        actor = _state_actor(db, uuid4)
+        db.session.commit()
+
+        with pytest.raises(ScmServiceError) as missing:
+            vista_state(db.session, actor.id, consultado="NO-EXISTE")
+        assert missing.value.code == "QR_NOT_FOUND"
+        assert missing.value.status_code == 404
+
+        with pytest.raises(ScmServiceError) as too_long:
+            vista_state(db.session, actor.id, consultado="X" * 161)
+        assert too_long.value.code == "FIELD_TOO_LONG"
+        assert too_long.value.status_code == 422
+
+
+def test_vista_state_consulted_returns_persisted_code_for_consumed_origin_by_code_and_qr(app):
+    from uuid import uuid4
+
+    from app import db
+    from app.models.scm_articulos import ScmArticulo
+    from app.models.scm_auditoria import ScmOperacion
+    from app.models.scm_inventory_kg import ScmEtiquetaUnidadKg, ScmUnidadFisicaKg
+    from app.models.scm_mesa_returns import ScmMesaRetornoOrigen, ScmMesaRetornoUnion
+    from app.services.scm_mesa_returns import vista_state
+
+    with app.app_context():
+        actor = _state_actor(db, uuid4)
+        article = ScmArticulo(
+            codigo=f"PC-{uuid4().hex[:8]}".upper(), nombre="Pieza origen consumido",
+            clase="PIEZA_COLOR", unidad_inventario="KG",
+        )
+        db.session.add(article)
+        db.session.flush()
+        source = ScmUnidadFisicaKg(
+            public_id=uuid4(), codigo="SRC-CONSULTED-1", articulo_scm_id=article.id,
+            estado="HISTORICA", estado_logistico="REVERSADA", estado_calidad="SIN_CONTROL",
+        )
+        target = ScmUnidadFisicaKg(
+            public_id=uuid4(), codigo="UNION-CONSULTED-1", articulo_scm_id=article.id,
+            estado="ACTIVA", estado_logistico="PENDIENTE_VERIFICACION", estado_calidad="SIN_CONTROL",
+        )
+        db.session.add_all([source, target])
+        db.session.flush()
+        source.unidad_raiz_id = source.id
+        target.unidad_raiz_id = target.id
+        label_id = uuid4()
+        db.session.add(ScmEtiquetaUnidadKg(
+            public_id=label_id, unidad_id=source.id, version=1,
+            payload_json={"v": 1, "label_id": str(label_id)},
+            payload_hash="d" * 64, estado="GENERADA",
+        ))
+        operation = ScmOperacion(
+            operation_id=uuid4(), endpoint="state-consulted-origin", actor_id=actor.id,
+            request_sha256="s" * 64, response_json=None,
+        )
+        db.session.add(operation)
+        db.session.flush()
+        union = ScmMesaRetornoUnion(
+            codigo=target.codigo, ciclo=1, articulo_scm_id=article.id,
+            pieza_color_sku="SKU-CONSULTED", color="ROJO", unidad_fisica_id=target.id,
+            station_id="station-2", actor_id=actor.id, operation_id=operation.operation_id,
+        )
+        db.session.add(union)
+        db.session.flush()
+        db.session.add(ScmMesaRetornoOrigen(
+            union_id=union.id, unidad_fisica_id=source.id, ciclo=1,
+            neto_retirado_kg="2.000", pieza_color_sku="SKU-CONSULTED", color="ROJO",
+            actor_id=actor.id,
+        ))
+        db.session.commit()
+
+        for scan in (source.codigo, f'{{"v":1,"label_id":"{label_id}"}}'):
+            state = vista_state(db.session, actor.id, consultado=scan)
+            assert state["resolved_code"] == source.codigo
+            assert {item["code"] for item in state["units"]} == {target.codigo}
+            assert {item["code"] for item in state["pending_unions"]} == {target.codigo}
 
 
 def test_vista_state_exposes_matching_variant_hex_for_normal_and_pending_units(app):

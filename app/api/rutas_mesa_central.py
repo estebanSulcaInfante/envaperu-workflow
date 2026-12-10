@@ -112,7 +112,12 @@ def mesa_operation(operation):
         return jsonify(error="La cuenta de esta estación solo puede operar Inventario de Mesa."), 403
     if request.method == "GET":
         if path == "/state":
-            payload = returns.vista_state(db.session, g.mesa_actor_id)
+            if "codigo" in request.args:
+                payload = returns.vista_state(
+                    db.session, g.mesa_actor_id, consultado=request.args.get("codigo"),
+                )
+            else:
+                payload = returns.vista_state(db.session, g.mesa_actor_id)
             enabled = _returns_enabled()
             payload["retornos_habilitados"] = enabled
             payload["retornos_mensaje"] = None if enabled else _RETURNS_CLOSED_MESSAGE
