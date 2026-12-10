@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 
 from sqlalchemy import case, func, or_, select
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import lazyload, selectinload
 
 from app.extensions import db
 from app.models.scm_articulos import ScmArticulo, ScmArticuloPiezaColor
@@ -238,10 +238,10 @@ def _manga_aliases_by_id(session, manga_ids):
     if not manga_ids:
         return {}
     aliases = {}
-    mangas = session.scalars(select(ScmManga).where(ScmManga.id.in_(manga_ids))).all()
+    mangas = session.execute(select(ScmManga.id, ScmManga.codigo).where(ScmManga.id.in_(manga_ids))).all()
     for manga in mangas:
         aliases[manga.id] = [manga.codigo]
-    labels = session.scalars(select(ScmEtiquetaManga).where(
+    labels = session.scalars(select(ScmEtiquetaManga).options(lazyload("*")).where(
         ScmEtiquetaManga.manga_id.in_(manga_ids),
         ScmEtiquetaManga.tipo == "PREPESAJE",
     ).order_by(ScmEtiquetaManga.manga_id, ScmEtiquetaManga.version.desc())).all()
@@ -282,7 +282,7 @@ def _aliases_by_unit(session, unit_ids):
     if not unit_ids:
         return {}
     aliases = {unit_id: [] for unit_id in unit_ids}
-    labels = session.scalars(select(ScmEtiquetaUnidadKg).where(
+    labels = session.scalars(select(ScmEtiquetaUnidadKg).options(lazyload("*")).where(
         ScmEtiquetaUnidadKg.unidad_id.in_(unit_ids)
     ).order_by(ScmEtiquetaUnidadKg.unidad_id, ScmEtiquetaUnidadKg.version.desc())).all()
     seen_units = set()
@@ -451,7 +451,7 @@ def vista_state(session, actor_id):
     # Keep this endpoint below the station timeout even with a large backlog:
     # resolve live units, latest withdrawals, labels and original production
     # existences in bounded queries instead of querying each QR independently.
-    live_units = session.scalars(select(ScmUnidadFisicaKg).where(
+    live_units = session.scalars(select(ScmUnidadFisicaKg).options(lazyload("*")).where(
         ScmUnidadFisicaKg.estado == "ACTIVA",
         ScmUnidadFisicaKg.estado_logistico == "RETIRADA_ARMADO",
     ).options(
@@ -463,14 +463,14 @@ def vista_state(session, actor_id):
     unit_ids = [unit.id for unit in live_units]
     latest_items = {}
     if unit_ids:
-        items = session.scalars(select(ScmRetiroArmadoKgItem).where(
+        items = session.scalars(select(ScmRetiroArmadoKgItem).options(lazyload("*")).where(
             ScmRetiroArmadoKgItem.unidad_id.in_(unit_ids)
         ).join(ScmRetiroArmadoKg).options(
             selectinload(ScmRetiroArmadoKgItem.retiro)
         ).order_by(ScmRetiroArmadoKgItem.unidad_id, ScmRetiroArmadoKg.created_at.desc(), ScmRetiroArmadoKg.id.desc())).all()
         for item in items:
             latest_items.setdefault(item.unidad_id, item)
-    all_unions = session.scalars(select(ScmMesaRetornoUnion).options(
+    all_unions = session.scalars(select(ScmMesaRetornoUnion).options(lazyload("*")).options(
         selectinload(ScmMesaRetornoUnion.articulo)
         .selectinload(ScmArticulo.pieza_color)
         .selectinload(ScmArticuloPiezaColor.pieza_color)
@@ -481,7 +481,7 @@ def vista_state(session, actor_id):
     label_unit_ids = set(unit_ids).union(item.unidad_fisica_id for item in all_unions)
     original_existence = {}
     if label_unit_ids:
-        existences = session.scalars(select(ScmExistenciaMangaKg).where(
+        existences = session.scalars(select(ScmExistenciaMangaKg).options(lazyload("*")).where(
             ScmExistenciaMangaKg.unidad_fisica_kg_id.in_(label_unit_ids),
             ScmExistenciaMangaKg.estado_logistico != "REVERSADA",
         ).options(
@@ -525,7 +525,7 @@ def vista_state(session, actor_id):
     received_unions = [item for item in all_unions if item.estado == "RECIBIDA"]
     receipt_by_union_id = {}
     if received_unions:
-        receipt_rows = session.scalars(select(ScmMesaRetornoRecibo).where(
+        receipt_rows = session.scalars(select(ScmMesaRetornoRecibo).options(lazyload("*")).where(
             ScmMesaRetornoRecibo.union_id.in_([item.id for item in received_unions]),
         ).order_by(ScmMesaRetornoRecibo.union_id, ScmMesaRetornoRecibo.created_at.desc())).all()
         for receipt in receipt_rows:
