@@ -97,6 +97,17 @@ def test_e1_is_limited_to_inventory_and_cannot_use_generic_station_api(app, clie
     assert generic.status_code == 403
 
 
+def test_both_stations_use_demand_loaded_inventory_views_and_fail_closed_queries(app, client, mesa_tokens, monkeypatch):
+    monkeypatch.delenv("SCM_MESA_INVENTARIO_HABILITADO", raising=False)
+    for token in (mesa_tokens["e1"], mesa_tokens["e2"]):
+        headers = _headers(token, key=False)
+        assert client.get("/api/integration/v1/mesa/inventario/estado?vista=resumen", headers=headers).get_json() == {"por_pesar": 0}
+        assert set(client.get("/api/integration/v1/mesa/inventario/estado?vista=articulos", headers=headers).get_json()) == {"articulos", "zonas"}
+        assert client.get("/api/integration/v1/mesa/inventario/estado?codigo=NO-EXISTE", headers=headers).status_code == 404
+        assert client.get("/api/integration/v1/mesa/inventario/estado?codigo=X&zona=Z", headers=headers).status_code == 400
+        assert client.get("/api/integration/v1/mesa/inventario/estado?codigo=X&codigo=Y", headers=headers).status_code == 400
+
+
 def test_e2_gates_remain_separate_from_inventory_flag(app, client, mesa_tokens, monkeypatch):
     monkeypatch.setenv("SCM_MESA_INVENTARIO_HABILITADO", "1")
     monkeypatch.delenv("SCM_MESA_MOVIMIENTOS_HABILITADOS", raising=False)
@@ -163,6 +174,30 @@ def test_return_flag_falls_back_to_legacy_for_existing_deployments(app, client, 
     assert state.get_json()["retornos_habilitados"] is True
 
 
+def test_state_query_is_authenticated_and_rejects_unknown_identity_without_writes(app, client, mesa_tokens, monkeypatch):
+    monkeypatch.setenv("SCM_MESA_RETORNOS_HABILITADOS", "1")
+    e2 = _headers(mesa_tokens["e2"], key=False)
+
+    state = client.get("/api/integration/v1/mesa/state", headers=e2)
+    assert state.status_code == 200
+    assert set((state.get_json() or {})) >= {"units", "receipts", "pending_unions", "retornos_habilitados"}
+    assert "resolved_code" not in state.get_json()
+
+    missing = client.get(
+        "/api/integration/v1/mesa/state?codigo=NO-EXISTE",
+        headers=e2,
+    )
+    assert missing.status_code == 404
+    assert missing.get_json()["error"]["code"] == "QR_NOT_FOUND"
+
+    too_long = client.get(
+        "/api/integration/v1/mesa/state?codigo=" + ("X" * 161),
+        headers=e2,
+    )
+    assert too_long.status_code == 422
+    assert too_long.get_json()["error"]["code"] == "FIELD_TOO_LONG"
+
+
 def test_capture_station_and_kg_base_are_bound_to_authenticated_station(app, mesa_tokens):
     with app.app_context():
         actor = Trabajador.query.filter_by(codigo="ESTACION-1-INV").one()
@@ -220,3 +255,14 @@ def test_e1_provision_accepts_digest_and_is_idempotent_without_storing_secret(ap
         assert station.token_hash == digest
         assert {cap.codigo for cap in role.capacidades} == {"INVENTARIO_VER", "INVENTARIO_AJUSTAR"}
         assert actor.codigo not in station.token_hash
+        db.session.add(ScmCapacidad(codigo="RETORNO_RECIBIR", nombre="Recibir retorno"))
+        db.session.commit()
+        provision(db.session, digest, is_sha256=True, habilitar_retornos=True)
+        provision(db.session, digest, is_sha256=True)
+        assert {cap.codigo for cap in role.capacidades} == {"RETORNO_RECIBIR", "INVENTARIO_VER", "INVENTARIO_AJUSTAR"}
+        assert station.token_hash == digest
+        other = Trabajador(codigo="OTRO", nombres="Otro", apellidos="Operario", roles=[role])
+        db.session.add(other)
+        db.session.commit()
+        with pytest.raises(RuntimeError, match="otro trabajador"):
+            provision(db.session, digest, is_sha256=True, habilitar_retornos=True)

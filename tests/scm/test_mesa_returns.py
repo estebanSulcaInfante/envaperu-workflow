@@ -268,7 +268,11 @@ def test_pending_union_revalidates_label_id_before_receiving(app):
         assert invalidated.value.code == "KG_LABEL_NOT_PRINTABLE"
 
 
-def test_http_union_and_receive_state_use_distinct_operation_keys_and_receipt_time(app, client, monkeypatch):
+@pytest.mark.parametrize("station_code,actor_code", [
+    ("MESA-ESTACION-1", "ESTACION-1-INV"),
+    ("MESA-ESTACION-2", "ESTACION-2"),
+])
+def test_http_union_and_receive_state_use_distinct_operation_keys_and_receipt_time(app, client, monkeypatch, station_code, actor_code):
     import hashlib
     from uuid import uuid4
 
@@ -291,7 +295,7 @@ def test_http_union_and_receive_state_use_distinct_operation_keys_and_receipt_ti
         capability = ScmCapacidad(codigo="RETORNO_RECIBIR", nombre="Retorno Mesa")
         role = RolOperativo(codigo=f"MESA-{uuid4().hex[:8]}", nombre="Mesa")
         role.capacidades.append(capability)
-        actor = Trabajador(codigo="ESTACION-2", nombres="Mesa", apellidos="Dos", activo=True)
+        actor = Trabajador(codigo=actor_code, nombres="Mesa", apellidos="Prueba", activo=True)
         actor.roles.append(role)
         article = ScmArticulo(
             codigo=f"PC-HTTP-{uuid4().hex[:8]}".upper(), nombre="Pieza HTTP",
@@ -302,9 +306,19 @@ def test_http_union_and_receive_state_use_distinct_operation_keys_and_receipt_ti
             codigo="PRODUCCION_KG", nombre="Produccion KG", almacen=warehouse, tipo="POSICION",
         )
         station = EstacionPesaje(
-            station_id=str(uuid4()), codigo="MESA-ESTACION-2", nombre="Mesa", ubicacion="Mesa",
+            station_id=str(uuid4()), codigo=station_code, nombre="Mesa", ubicacion="Mesa",
             token_hash=hashlib.sha256(token.encode()).hexdigest(),
         )
+        other_code = "MESA-ESTACION-2" if station_code == "MESA-ESTACION-1" else "MESA-ESTACION-1"
+        other_actor = Trabajador(
+            codigo="ESTACION-2" if other_code == "MESA-ESTACION-2" else "ESTACION-1-INV",
+            nombres="Otra", apellidos="Mesa", activo=True, roles=[role],
+        )
+        other_station = EstacionPesaje(
+            station_id=str(uuid4()), codigo=other_code, nombre="Otra mesa", ubicacion="Otra mesa",
+            token_hash=hashlib.sha256(b"other-station").hexdigest(),
+        )
+        db.session.add_all([other_actor, other_station])
         db.session.add_all([capability, role, actor, article, warehouse, location, station])
         db.session.flush()
         db.session.add(ScmAlmacenTrabajador(
@@ -357,16 +371,43 @@ def test_http_union_and_receive_state_use_distinct_operation_keys_and_receipt_ti
     assert union_response.status_code == 201
     pending = union_response.get_json()
     assert pending["union_operation_id"] == str(union_key)
+    state_url = "/api/integration/v1/mesa/state"
+    foreign_headers = {"Authorization": "Bearer other-station"}
+    pending_list = client.get(state_url, headers=foreign_headers, query_string={"vista": "uniones-pendientes"})
+    assert pending_list.status_code == 200
+    assert pending_list.get_json()["pending_unions"] == []
+    foreign_scan = client.get(state_url, headers=foreign_headers, query_string={"codigo": pending["codigo"]})
+    assert foreign_scan.status_code == 409
+    foreign_label = client.get(f"/api/integration/v1/mesa/retornos/etiqueta/{pending['codigo']}", headers=foreign_headers)
+    assert foreign_label.status_code == 409
+    foreign_capture = {
+        "token": "other-reading", "codigo": pending["codigo"], "kg": "3.000", "base": "NT",
+        "captured_at": "2026-11-28T22:00:00Z", "source": "PESAJE-PLANTA-01/shared-read-only", "reading_id": "frame-for-test", "purpose": "RETORNO",
+    }
+    foreign_receive = client.post("/api/integration/v1/mesa/receive",
+        headers={**foreign_headers, "Idempotency-Key": str(uuid4())},
+        json={"codigo": pending["codigo"], "captura": foreign_capture},
+    )
+    assert foreign_receive.status_code == 404
 
     receive_key = uuid4()
     headers["Idempotency-Key"] = str(receive_key)
+    proof = {"reading_id": "frame-e1-104", "source": "PESAJE-PLANTA-01/shared-read-only", "purpose": "RETORNO"} if actor_code == "ESTACION-1-INV" else {}
+    if proof:
+        unverified = client.post("/api/integration/v1/mesa/receive", headers=headers, json={
+            "codigo": pending["codigo"], "captura": {
+                "token": "captura-incompleta", "codigo": pending["codigo"], "kg": "3.000", "base": "NT",
+                "captured_at": "2026-11-28T22:00:00Z", **proof, "purpose": "INVENTARIO",
+            },
+        })
+        assert unverified.status_code == 422
     receive_response = client.post(
         "/api/integration/v1/mesa/receive", headers=headers,
         json={
             "codigo": pending["codigo"],
             "captura": {
                 "token": "http-receive-capture", "codigo": pending["codigo"],
-                "kg": "3.000", "base": "NT", "captured_at": "2026-11-28T22:00:00Z",
+                "kg": "3.000", "base": "NT", "captured_at": "2026-11-28T22:00:00Z", **proof,
             },
         },
     )
@@ -378,6 +419,11 @@ def test_http_union_and_receive_state_use_distinct_operation_keys_and_receipt_ti
     with app.app_context():
         receipt = db.session.query(ScmMesaRetornoRecibo).one()
         union = db.session.get(ScmMesaRetornoUnion, receipt.union_id)
+        from app.models.scm_inventory_kg import ScmMovimientoInventarioKg
+        movement = db.session.get(ScmMovimientoInventarioKg, receipt.movimiento_id)
+        assert movement.motivo == f"Retorno Mesa Estación {station_code[-1]} medido"
+        if proof:
+            assert union.captura_reading_id == proof["reading_id"]
         state_response = client.get("/api/integration/v1/mesa/state", headers={"Authorization": f"Bearer {token}"})
         assert state_response.status_code == 200
         state_receipt = state_response.get_json()["receipts"][0]
@@ -390,6 +436,19 @@ def test_http_union_and_receive_state_use_distinct_operation_keys_and_receipt_ti
         assert received["created_at"] == state_receipt["created_at"]
         assert received["receipt_id"] == state_receipt["receipt_id"]
         assert receipt.created_at != union.created_at
+
+        history_response = client.get(
+            "/api/integration/v1/mesa/state?vista=historial&page=1&per_page=1",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert history_response.status_code == 200
+        history = history_response.get_json()
+        assert history["page"] == 1 and history["per_page"] == 1
+        assert history["has_more"] is False
+        assert history["receipts"][0]["can_reprint"] is True
+        assert history["receipts"][0]["origins"]
+        assert history["receipts"][0]["origenes"]
+        assert "contexto" in history["receipts"][0]
 
 
 def test_union_return_uses_one_shared_100g_margin_over_all_origins(app):
@@ -419,7 +478,7 @@ def test_union_return_uses_one_shared_100g_margin_over_all_origins(app):
         article = ScmArticulo(codigo=f"PC-MARGIN-{uuid4().hex[:8]}".upper(), nombre="Pieza unión margen", clase="PIEZA_COLOR", unidad_inventario="KG")
         warehouse = ScmAlmacen(codigo=f"WH-MARGIN-{uuid4().hex[:8]}".upper(), nombre="Produccion margen", tipo="PIEZAS_WIP")
         location = ScmUbicacionInventario(codigo="PRODUCCION_KG", nombre="Produccion KG", almacen=warehouse, tipo="POSICION")
-        station = EstacionPesaje(station_id="ESTACION-2", codigo="MESA-MARGIN", nombre="Mesa margen", ubicacion="Mesa", token_hash="margin")
+        station = EstacionPesaje(station_id="ESTACION-2", codigo="MESA-ESTACION-2", nombre="Mesa margen", ubicacion="Mesa", token_hash="margin")
         db.session.add_all([capability, role, actor, article, warehouse, location, station])
         db.session.flush()
         db.session.add(ScmAlmacenTrabajador(almacen_id=warehouse.id, trabajador_id=actor.id, clases_articulo_json=["PIEZA_COLOR"], asignado_por_id=actor.id))
@@ -502,7 +561,7 @@ def test_simple_mesa_return_uses_margin_and_replays_without_duplicate_entry(app)
         article = ScmArticulo(codigo=f"PC-SIMPLE-{uuid4().hex[:8]}".upper(), nombre="Pieza simple margen", clase="PIEZA_COLOR", unidad_inventario="KG")
         warehouse = ScmAlmacen(codigo=f"WH-SIMPLE-{uuid4().hex[:8]}".upper(), nombre="Produccion simple", tipo="PIEZAS_WIP")
         location = ScmUbicacionInventario(codigo="PRODUCCION_KG", nombre="Produccion KG", almacen=warehouse, tipo="POSICION")
-        station = EstacionPesaje(station_id="ESTACION-2", codigo="MESA-SIMPLE", nombre="Mesa simple", ubicacion="Mesa", token_hash="simple")
+        station = EstacionPesaje(station_id="ESTACION-2", codigo="MESA-ESTACION-2", nombre="Mesa simple", ubicacion="Mesa", token_hash="simple")
         db.session.add_all([capability, role, actor, article, warehouse, location, station])
         db.session.flush()
         db.session.add(ScmAlmacenTrabajador(almacen_id=warehouse.id, trabajador_id=actor.id, clases_articulo_json=["PIEZA_COLOR"], asignado_por_id=actor.id))
@@ -595,6 +654,114 @@ def test_vista_state_empty_is_a_safe_station_contract(app):
         assert state == {"units": [], "receipts": [], "pending_unions": []}
 
 
+def test_vista_state_pending_view_is_an_envelope_without_history_or_catalog(app):
+    """The pending-union view must not hydrate the legacy return catalogue."""
+    from uuid import uuid4
+
+    from app import db
+    from app.models.scm_articulos import ScmArticulo
+    from app.models.scm_auditoria import ScmOperacion
+    from app.models.scm_inventory_kg import ScmUnidadFisicaKg
+    from app.models.scm_mesa_returns import ScmMesaRetornoUnion
+    from app.services.scm_mesa_returns import vista_state
+
+    with app.app_context():
+        actor = _state_actor(db, uuid4)
+        article = ScmArticulo(
+            codigo=f"PC-{uuid4().hex[:8]}".upper(), nombre="Pieza pendiente",
+            clase="PIEZA_COLOR", unidad_inventario="KG",
+        )
+        db.session.add(article)
+        db.session.flush()
+        unit = ScmUnidadFisicaKg(
+            public_id=uuid4(), codigo="RET-VIEW-PENDING", articulo_scm_id=article.id,
+            estado="ACTIVA", estado_logistico="PENDIENTE_VERIFICACION", estado_calidad="SIN_CONTROL",
+        )
+        db.session.add(unit)
+        db.session.flush()
+        unit.unidad_raiz_id = unit.id
+        operation = ScmOperacion(
+            operation_id=uuid4(), endpoint="state-pending-view", actor_id=actor.id,
+            request_sha256="p" * 64, response_json=None,
+        )
+        db.session.add(operation)
+        db.session.flush()
+        db.session.add(ScmMesaRetornoUnion(
+            codigo=unit.codigo, ciclo=1, articulo_scm_id=article.id,
+            pieza_color_sku="SKU-PENDING", color="ROJO", unidad_fisica_id=unit.id,
+            station_id="station-2", actor_id=actor.id, operation_id=operation.operation_id,
+        ))
+        db.session.commit()
+
+        state = vista_state(db.session, actor.id, vista="uniones-pendientes")
+
+        assert set(state) >= {"units", "receipts", "pending_unions"}
+        assert state["units"] == []
+        assert state["receipts"] == []
+        assert state["pending_unions"][0]["code"] == unit.codigo
+        assert state["pending_unions"][0]["origenes"] == []
+        assert state["pending_unions"][0]["origins"] == []
+        assert "contexto" in state["pending_unions"][0]
+
+
+def test_vista_state_history_is_paginated_and_exposes_reprint_flag(app):
+    from uuid import uuid4
+
+    from app import db
+    from app.services.scm_mesa_returns import vista_state
+
+    with app.app_context():
+        actor = _state_actor(db, uuid4)
+        db.session.commit()
+
+        state = vista_state(db.session, actor.id, vista="historial", page=1, per_page=20)
+
+        assert state["units"] == []
+        assert state["pending_unions"] == []
+        assert state["receipts"] == []
+        assert state["page"] == 1
+        assert state["per_page"] == 20
+        assert state["has_more"] is False
+
+
+def test_state_rejects_invalid_view_pagination_and_duplicates(app, client, monkeypatch):
+    import hashlib
+    import uuid
+
+    from app import db
+    from app.models.estacion_pesaje import EstacionPesaje
+    from app.models.scm_catalogos import ScmCapacidad
+    from app.models.trabajador import RolOperativo, Trabajador
+    token = "state-query-token-" + "z" * 32
+    with app.app_context():
+        capability = ScmCapacidad(codigo="RETORNO_RECIBIR", nombre="Retorno Mesa")
+        role = RolOperativo(codigo=f"STATE-QUERY-{uuid.uuid4().hex[:8]}", nombre="Mesa")
+        role.capacidades.append(capability)
+        actor = Trabajador(codigo="ESTACION-2", nombres="Mesa", apellidos="Dos", activo=True)
+        actor.roles.append(role)
+        db.session.add_all([capability, role, actor, EstacionPesaje(
+            station_id=str(uuid.uuid4()), codigo="MESA-ESTACION-2", nombre="Mesa",
+            ubicacion="Mesa", estado_admin="ACTIVA",
+            token_hash=hashlib.sha256(token.encode()).hexdigest(),
+        )])
+        db.session.commit()
+    monkeypatch.setenv("SCM_MESA_RETORNOS_HABILITADOS", "1")
+    headers = {"Authorization": f"Bearer {token}"}
+
+    for query in (
+        "vista=otra",
+        "vista=historial&page=0",
+        "vista=historial&page=2147483648",
+        "vista=historial&page=1_0",
+        "vista=historial&page=-1",
+        "vista=historial&per_page=51",
+        "vista=historial&page=1&page=2",
+        "vista=uniones-pendientes&codigo=X",
+    ):
+        response = client.get(f"/api/integration/v1/mesa/state?{query}", headers=headers)
+        assert response.status_code == 400, (query, response.get_json())
+
+
 def test_vista_state_lists_two_pending_unions_with_aliases(app):
     import json
     from uuid import uuid4
@@ -634,7 +801,144 @@ def test_vista_state_lists_two_pending_unions_with_aliases(app):
         assert len(state["units"]) == 2
         assert {item["code"] for item in state["units"]} == {"RET-P-1", "RET-P-2"}
         assert all(item["status"] == "pending" and item["aliases"] == [item["code"]] for item in state["units"])
+        assert all("label_id" not in item for item in state["units"])
+        assert all("aliases" not in item and "label_id" not in item for item in state["pending_unions"])
         assert all(item["color_hex"] is None for item in state["units"])
+
+
+def test_vista_state_consulted_filters_to_related_unit_without_materializing_catalog(app):
+    from uuid import uuid4
+
+    from app import db
+    from app.models.scm_articulos import ScmArticulo
+    from app.models.scm_auditoria import ScmOperacion
+    from app.models.scm_inventory_kg import ScmUnidadFisicaKg
+    from app.models.scm_mesa_returns import ScmMesaRetornoUnion
+    from app.services.scm_mesa_returns import vista_state
+
+    with app.app_context():
+        actor = _state_actor(db, uuid4)
+        article = ScmArticulo(
+            codigo=f"PC-{uuid4().hex[:8]}".upper(), nombre="Pieza consultada",
+            clase="PIEZA_COLOR", unidad_inventario="KG",
+        )
+        db.session.add(article)
+        db.session.flush()
+        for index in (1, 2):
+            unit = ScmUnidadFisicaKg(
+                public_id=uuid4(), codigo=f"RET-C-{index}", articulo_scm_id=article.id,
+                estado="ACTIVA", estado_logistico="PENDIENTE_VERIFICACION",
+                estado_calidad="SIN_CONTROL",
+            )
+            db.session.add(unit)
+            db.session.flush()
+            unit.unidad_raiz_id = unit.id
+            operation = ScmOperacion(
+                operation_id=uuid4(), endpoint=f"state-consulted-{index}", actor_id=actor.id,
+                request_sha256=(str(index) * 64), response_json=None,
+            )
+            db.session.add(operation)
+            db.session.flush()
+            db.session.add(ScmMesaRetornoUnion(
+                codigo=unit.codigo, ciclo=index, articulo_scm_id=article.id,
+                pieza_color_sku=f"SKU-{index}", color="ROJO", unidad_fisica_id=unit.id,
+                station_id="station-2", actor_id=actor.id, operation_id=operation.operation_id,
+            ))
+        db.session.commit()
+
+        before = (len(db.session.new), len(db.session.dirty), len(db.session.deleted))
+        state = vista_state(db.session, actor.id, consultado="RET-C-1")
+        after = (len(db.session.new), len(db.session.dirty), len(db.session.deleted))
+
+        assert {item["code"] for item in state["units"]} == {"RET-C-1"}
+        assert {item["code"] for item in state["pending_unions"]} == {"RET-C-1"}
+        assert state["receipts"] == []
+        assert before == after == (0, 0, 0)
+
+
+def test_vista_state_consulted_rejects_unknown_and_overlong_identity(app):
+    from uuid import uuid4
+
+    from app import db
+    from app.services.scm_mesa_returns import vista_state
+    from app.services.scm_service_support import ScmServiceError
+
+    with app.app_context():
+        actor = _state_actor(db, uuid4)
+        db.session.commit()
+
+        with pytest.raises(ScmServiceError) as missing:
+            vista_state(db.session, actor.id, consultado="NO-EXISTE")
+        assert missing.value.code == "QR_NOT_FOUND"
+        assert missing.value.status_code == 404
+
+        with pytest.raises(ScmServiceError) as too_long:
+            vista_state(db.session, actor.id, consultado="X" * 161)
+        assert too_long.value.code == "FIELD_TOO_LONG"
+        assert too_long.value.status_code == 422
+
+
+def test_vista_state_consulted_returns_persisted_code_for_consumed_origin_by_code_and_qr(app):
+    from uuid import uuid4
+
+    from app import db
+    from app.models.scm_articulos import ScmArticulo
+    from app.models.scm_auditoria import ScmOperacion
+    from app.models.scm_inventory_kg import ScmEtiquetaUnidadKg, ScmUnidadFisicaKg
+    from app.models.scm_mesa_returns import ScmMesaRetornoOrigen, ScmMesaRetornoUnion
+    from app.services.scm_mesa_returns import vista_state
+
+    with app.app_context():
+        actor = _state_actor(db, uuid4)
+        article = ScmArticulo(
+            codigo=f"PC-{uuid4().hex[:8]}".upper(), nombre="Pieza origen consumido",
+            clase="PIEZA_COLOR", unidad_inventario="KG",
+        )
+        db.session.add(article)
+        db.session.flush()
+        source = ScmUnidadFisicaKg(
+            public_id=uuid4(), codigo="SRC-CONSULTED-1", articulo_scm_id=article.id,
+            estado="HISTORICA", estado_logistico="REVERSADA", estado_calidad="SIN_CONTROL",
+        )
+        target = ScmUnidadFisicaKg(
+            public_id=uuid4(), codigo="UNION-CONSULTED-1", articulo_scm_id=article.id,
+            estado="ACTIVA", estado_logistico="PENDIENTE_VERIFICACION", estado_calidad="SIN_CONTROL",
+        )
+        db.session.add_all([source, target])
+        db.session.flush()
+        source.unidad_raiz_id = source.id
+        target.unidad_raiz_id = target.id
+        label_id = uuid4()
+        db.session.add(ScmEtiquetaUnidadKg(
+            public_id=label_id, unidad_id=source.id, version=1,
+            payload_json={"v": 1, "label_id": str(label_id)},
+            payload_hash="d" * 64, estado="GENERADA",
+        ))
+        operation = ScmOperacion(
+            operation_id=uuid4(), endpoint="state-consulted-origin", actor_id=actor.id,
+            request_sha256="s" * 64, response_json=None,
+        )
+        db.session.add(operation)
+        db.session.flush()
+        union = ScmMesaRetornoUnion(
+            codigo=target.codigo, ciclo=1, articulo_scm_id=article.id,
+            pieza_color_sku="SKU-CONSULTED", color="ROJO", unidad_fisica_id=target.id,
+            station_id="station-2", actor_id=actor.id, operation_id=operation.operation_id,
+        )
+        db.session.add(union)
+        db.session.flush()
+        db.session.add(ScmMesaRetornoOrigen(
+            union_id=union.id, unidad_fisica_id=source.id, ciclo=1,
+            neto_retirado_kg="2.000", pieza_color_sku="SKU-CONSULTED", color="ROJO",
+            actor_id=actor.id,
+        ))
+        db.session.commit()
+
+        for scan in (source.codigo, f'{{"v":1,"label_id":"{label_id}"}}'):
+            state = vista_state(db.session, actor.id, consultado=scan)
+            assert state["resolved_code"] == source.codigo
+            assert {item["code"] for item in state["units"]} == {target.codigo}
+            assert {item["code"] for item in state["pending_unions"]} == {target.codigo}
 
 
 def test_vista_state_exposes_matching_variant_hex_for_normal_and_pending_units(app):
@@ -726,7 +1030,7 @@ def test_simple_return_can_complete_a_second_cycle(app):
         ScmUnidadFisicaKg,
     )
     from app.models.scm_inventory_operations import ScmAlmacen, ScmAlmacenTrabajador
-    from app.models.scm_mesa_returns import ScmMesaRetornoRecibo
+    from app.models.scm_mesa_returns import ScmMesaRetornoRecibo, ScmMesaRetornoUnion
     from app.models.trabajador import RolOperativo, Trabajador
     from app.services.scm_mesa_returns import dispatch, label, vista_state
 
@@ -825,3 +1129,25 @@ def test_simple_return_can_complete_a_second_cycle(app):
         }
         latest_label = label(db.session, actor.id, unit.codigo)
         assert latest_label["receipt_operation_id"] == second[0]["operation_id"]
+        history = vista_state(db.session, actor.id, vista="historial", page=1, per_page=1)
+        assert history["has_more"] is True
+        assert history["receipts"][0]["can_reprint"] is True
+        older = vista_state(db.session, actor.id, vista="historial", page=2, per_page=1)
+        assert older["receipts"][0]["can_reprint"] is False
+
+        # A newer pending cycle supersedes the received identity for QR-based
+        # printing; history must not point the station at the wrong operation.
+        pending_op = ScmOperacion(
+            operation_id=uuid4(), endpoint="pending-cycle-3", actor_id=actor.id,
+            request_sha256="c" * 64, response_json={}, estado_http=201,
+        )
+        db.session.add(pending_op)
+        db.session.flush()
+        db.session.add(ScmMesaRetornoUnion(
+            codigo=unit.codigo, ciclo=3, articulo_scm_id=article.id,
+            pieza_color_sku=article.codigo, color=None, unidad_fisica_id=unit.id,
+            station_id=station_id, actor_id=actor.id, operation_id=pending_op.operation_id,
+        ))
+        db.session.commit()
+        newest_received = vista_state(db.session, actor.id, vista="historial", page=1, per_page=1)
+        assert newest_received["receipts"][0]["can_reprint"] is False

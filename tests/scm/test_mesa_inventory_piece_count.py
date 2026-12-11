@@ -19,7 +19,7 @@ from app.models.scm_mesa_inventory import ScmMesaInventarioManga, ScmMesaInventa
 from app.models.scm_mesa_returns import ScmMesaRetornoUnion
 from app.models.scm_ot import ScmEtiquetaManga, ScmManga, ScmTrabajoImpresionManga
 from app.models.trabajador import RolOperativo, ScmCapacidad, Trabajador
-from app.services.scm_mesa_inventory import _manga_by_code, _pending_manga_details, _require_review_scope, _revision_measurement_values, _select_revision_control, dispatch, repesaje_etiqueta, vista_state, vista_state_conteo, vista_revision_sesion
+from app.services.scm_mesa_inventory import _manga_by_code, _pending_manga_details, _require_review_scope, _revision_measurement_values, _select_revision_control, candidato_repesaje, dispatch, repesaje_etiqueta, vista_state, vista_state_conteo, vista_revision_sesion, vista_state_identidad
 from app.services.scm_service_support import ScmServiceError
 
 
@@ -206,6 +206,30 @@ def test_label_exposes_compact_qr_for_current_original_prepesaje(app, count_acto
         prelabel.estado = "INVALIDADA"
         db.session.commit()
         assert unit_qr_value(db.session, unit) is None
+
+
+def test_identity_lookup_does_not_materialize_stock_shadow_and_reuses_candidate(app, review_actors):
+    requester, _approver = review_actors
+    with app.app_context():
+        _enable_piece_scope(requester)
+        code = "CENTRAL-TAPA-VERDE"
+        assert db.session.query(ScmMesaInventarioManga).filter_by(codigo=code).count() == 0
+        opened, _ = call(requester, "POST", "/sesiones", {
+            "nombre": "Consulta acotada", "piezas": ["Tapa"],
+            "zona": ZONE, "clave": "bounded-stock-lookup",
+        })
+        query = {"codigo": code, "sesion_id": opened["id"], "zona": ZONE}
+        candidate = candidato_repesaje(db.session, requester, query, station_id="ESTACION-2")
+        result = vista_state_identidad(
+            db.session, requester, code,
+            sesion_id=opened["id"], zona=ZONE, station_id="ESTACION-2",
+        )
+        assert result["codigo_resuelto"] == code
+        assert result["mangas"] == []
+        expected_candidate = {key: value for key, value in candidate.items() if key != "variantes"}
+        assert result["candidato"] == expected_candidate
+        assert result["zonas"] == [{"id": ZONE, "nombre": "Almacén general de piezas – 1.er piso"}]
+        assert db.session.query(ScmMesaInventarioManga).filter_by(codigo=code).count() == 0
 
 
 def test_named_count_freezes_all_color_variants_and_supports_rooms(app, count_actor):

@@ -1,7 +1,7 @@
 """Real Mesa return and many-to-many union commands.
 
 This adapter deliberately has a small contract for the station edge.  The
-server resolves the Estación 2 account, validates the edge-attested capture,
+server resolves the authenticated station account, validates the edge-attested capture,
 and performs the union, stock movement and canonical identity update in one
 transaction.  No kg is assigned to an origin during a union.
 """
@@ -15,7 +15,7 @@ import uuid
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 
-from sqlalchemy import case, func, or_, select
+from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.orm import lazyload, selectinload
 
 from app.extensions import db
@@ -113,21 +113,29 @@ def _iso(value):
     return value.astimezone(timezone.utc).isoformat()
 
 
-def _mesa_actor(session, actor_id):
+RETURN_ACCOUNTS = {"ESTACION-2": "ESTACION-2", "ESTACION-1-INV": "ESTACION-1"}
+
+
+def require_return_actor(session, actor_id):
     actor = load_actor(session, actor_id, capability="RETORNO_RECIBIR")
-    if actor.codigo != STATION_ID:
-        raise ScmServiceError("MESA_ACTOR_REQUIRED", "La operación requiere la cuenta propia de Estación 2.", status_code=403)
+    if actor.codigo not in RETURN_ACCOUNTS:
+        raise ScmServiceError("MESA_ACTOR_REQUIRED", "Se requiere una cuenta de estación de Retornos.", status_code=403)
     return actor
 
 
-def _assert_station(session, station_id):
+def _assert_station(session, station_id, actor):
     """Accept the authenticated station UUID (or the legacy symbolic test id)."""
     value = str(station_id or "").strip()
     station = session.get(EstacionPesaje, value) if value else None
-    if station is None and value.upper() != STATION_ID:
-        raise ScmServiceError("STATION_MISMATCH", "La operación no pertenece a Estación 2.", status_code=403)
+    identity = RETURN_ACCOUNTS[actor.codigo]
+    if station is None:
+        matches = value.upper() == identity
+    else:
+        matches = station.codigo == f"MESA-{identity}"
+    if not matches:
+        raise ScmServiceError("STATION_MISMATCH", "La cuenta no corresponde a la estación del retorno.", status_code=403)
     if station is not None and station.estado_admin != "ACTIVA":
-        raise ScmServiceError("STATION_DISABLED", "La Estación 2 está deshabilitada.", status_code=403)
+        raise ScmServiceError("STATION_DISABLED", "La estación está deshabilitada.", status_code=403)
     return value
 
 
@@ -303,6 +311,25 @@ def _aliases_by_unit(session, unit_ids):
     return aliases
 
 
+def _label_ids_by_unit(session, unit_ids):
+    """Return the current public label id without exposing storage ids."""
+    if not unit_ids:
+        return {}
+    result = {}
+    labels = session.scalars(select(ScmEtiquetaUnidadKg).where(
+        ScmEtiquetaUnidadKg.unidad_id.in_(unit_ids)
+    ).order_by(ScmEtiquetaUnidadKg.unidad_id, ScmEtiquetaUnidadKg.version.desc())).all()
+    seen_units = set()
+    for label in labels:
+        if label.unidad_id in seen_units:
+            continue
+        seen_units.add(label.unidad_id)
+        if label.estado == "INVALIDADA":
+            continue
+        result[label.unidad_id] = str(label.public_id)
+    return result
+
+
 def _source_code(item):
     if isinstance(item, str):
         return item
@@ -417,6 +444,18 @@ def _origin_items(data):
 
 
 def _union_payload(value):
+    origin_payload = [{"code": row.unidad_fisica.codigo if row.unidad_fisica else None,
+                       "unidad_id": str(row.unidad_fisica_id), "retiro_id": str(row.retiro_id) if row.retiro_id else None,
+                       "lote_id": row.lote_id, "lote": row.lote_snapshot,
+                       "ot_date": row.ot_date, "ot_shift": row.ot_shift,
+                       "neto_retirado": _fmt(row.neto_retirado_kg),
+                       "estado": row.estado} for row in value.origenes]
+    origin_codes = [item["code"] or item["unidad_id"] for item in origin_payload]
+    contexto = {"piece": value.articulo.nombre if value.articulo else None,
+                "pieza": value.articulo.nombre if value.articulo else None,
+                "pieza_codigo": value.pieza_color_sku, "color": value.color,
+                "color_hex": _article_color_hex(value.articulo, value.color),
+                "origins": origin_codes, "origenes": origin_payload}
     return {
         "id": str(value.id), "code": value.codigo, "codigo": value.codigo, "ciclo": value.ciclo, "estado": value.estado,
         "union_operation_id": str(value.operation_id),
@@ -425,11 +464,7 @@ def _union_payload(value):
         "color": value.color, "color_hex": _article_color_hex(value.articulo, value.color), "zona": value.zona_hallazgo,
         "bruto": _fmt(value.bruto_kg), "tara": _fmt(value.tara_kg), "neto": _fmt(value.neto_kg),
         "unidad_id": str(value.unidad_fisica_id),
-        "origenes": [{"code": row.unidad_fisica.codigo if row.unidad_fisica else None, "unidad_id": str(row.unidad_fisica_id), "retiro_id": str(row.retiro_id) if row.retiro_id else None,
-                      "lote_id": row.lote_id, "lote": row.lote_snapshot,
-                      "ot_date": row.ot_date, "ot_shift": row.ot_shift,
-                      "neto_retirado": _fmt(row.neto_retirado_kg),
-                      "estado": row.estado} for row in value.origenes],
+        "origenes": origin_payload, "origins": origin_codes, "contexto": contexto,
         "net_kg": _fmt(value.neto_kg),
         "created_at": _iso(value.created_at),
         "movimiento_id": str(value.movimiento_id) if value.movimiento_id else None,
@@ -445,16 +480,42 @@ def _unit_label_payload(value, article=None):
             "zona": None, "neto": _fmt(measured), "bruto": None, "tara": None}
 
 
-def vista_state(session, actor_id):
+def _vista_state_legacy(session, actor_id, consultado=None):
     """Read-only station state: returnable units and received receipts."""
-    _mesa_actor(session, actor_id)
+    require_return_actor(session, actor_id)
+    consulted_code = _text(consultado, "codigo") if consultado is not None else None
+    consulted_unit_id = None
+    resolved_code = None
+    if consulted_code is not None:
+        # Resolve the single identity first.  This is intentionally separate
+        # from the catalogue query below so a scan never materializes every
+        # returnable unit just to answer one lookup.
+        consulted_union = session.scalar(select(ScmMesaRetornoUnion).where(
+            ScmMesaRetornoUnion.codigo == consulted_code,
+        ).order_by(ScmMesaRetornoUnion.ciclo.desc()).limit(1))
+        if consulted_union is not None:
+            consulted_unit = _unit_by_code(session, consulted_union.codigo)
+            if consulted_unit is None:
+                consulted_unit = session.get(ScmUnidadFisicaKg, consulted_union.unidad_fisica_id)
+        else:
+            consulted_unit = _unit_by_code(session, consulted_code)
+        if consulted_unit is None:
+            raise ScmServiceError(
+                "QR_NOT_FOUND", "La identidad de retorno no existe.", status_code=404,
+            )
+        consulted_unit_id = consulted_unit.id
+        resolved_code = consulted_unit.codigo
+
     # Keep this endpoint below the station timeout even with a large backlog:
     # resolve live units, latest withdrawals, labels and original production
     # existences in bounded queries instead of querying each QR independently.
-    live_units = session.scalars(select(ScmUnidadFisicaKg).options(lazyload("*")).where(
+    live_units_query = select(ScmUnidadFisicaKg).where(
         ScmUnidadFisicaKg.estado == "ACTIVA",
         ScmUnidadFisicaKg.estado_logistico == "RETIRADA_ARMADO",
-    ).options(
+    )
+    if consulted_unit_id is not None:
+        live_units_query = live_units_query.where(ScmUnidadFisicaKg.id == consulted_unit_id)
+    live_units = session.scalars(live_units_query.options(lazyload("*")).options(
         selectinload(ScmUnidadFisicaKg.articulo)
         .selectinload(ScmArticulo.pieza_color)
         .selectinload(ScmArticuloPiezaColor.pieza_color)
@@ -463,21 +524,38 @@ def vista_state(session, actor_id):
     unit_ids = [unit.id for unit in live_units]
     latest_items = {}
     if unit_ids:
-        items = session.scalars(select(ScmRetiroArmadoKgItem).options(lazyload("*")).where(
+        item_query = select(ScmRetiroArmadoKgItem).options(lazyload("*")).where(
             ScmRetiroArmadoKgItem.unidad_id.in_(unit_ids)
         ).join(ScmRetiroArmadoKg).options(
             selectinload(ScmRetiroArmadoKgItem.retiro)
-        ).order_by(ScmRetiroArmadoKgItem.unidad_id, ScmRetiroArmadoKg.created_at.desc(), ScmRetiroArmadoKg.id.desc())).all()
+        ).order_by(ScmRetiroArmadoKgItem.unidad_id, ScmRetiroArmadoKg.created_at.desc(), ScmRetiroArmadoKg.id.desc())
+        items = session.scalars(item_query).all()
         for item in items:
             latest_items.setdefault(item.unidad_id, item)
-    all_unions = session.scalars(select(ScmMesaRetornoUnion).options(lazyload("*")).options(
+    union_query = select(ScmMesaRetornoUnion).options(lazyload("*")).options(
         selectinload(ScmMesaRetornoUnion.articulo)
         .selectinload(ScmArticulo.pieza_color)
         .selectinload(ScmArticuloPiezaColor.pieza_color)
         .selectinload(PiezaColor.color_produccion_rel),
         selectinload(ScmMesaRetornoUnion.unidad_fisica),
         selectinload(ScmMesaRetornoUnion.origenes).selectinload(ScmMesaRetornoOrigen.unidad_fisica),
-    ).order_by(ScmMesaRetornoUnion.created_at.desc(), ScmMesaRetornoUnion.ciclo.desc())).all()
+    ).order_by(ScmMesaRetornoUnion.created_at.desc(), ScmMesaRetornoUnion.ciclo.desc())
+    if consulted_unit_id is not None:
+        related_origin_ids = select(ScmMesaRetornoOrigen.union_id).where(
+            ScmMesaRetornoOrigen.unidad_fisica_id == consulted_unit_id,
+        )
+        union_query = union_query.where(or_(
+            ScmMesaRetornoUnion.unidad_fisica_id == consulted_unit_id,
+            ScmMesaRetornoUnion.id.in_(related_origin_ids),
+        ))
+    all_unions = session.scalars(union_query).all()
+    if consulted_unit_id is not None and any(
+        item.actor_id != actor_id and item.estado != "RECIBIDA" for item in all_unions
+    ):
+        raise ScmServiceError(
+            "RETURN_OTHER_STATION", "Esta manga pertenece a una unión pendiente. Pésala en la estación que creó la unión.",
+            status_code=409,
+        )
     label_unit_ids = set(unit_ids).union(item.unidad_fisica_id for item in all_unions)
     original_existence = {}
     if label_unit_ids:
@@ -493,6 +571,7 @@ def vista_state(session, actor_id):
         for existence in existences:
             original_existence.setdefault(existence.unidad_fisica_kg_id, existence)
     aliases = _aliases_by_unit(session, label_unit_ids)
+    label_ids = _label_ids_by_unit(session, label_unit_ids) if consulted_code is not None else {}
     manga_aliases = _manga_aliases_by_id(session, [item.manga_id for item in original_existence.values() if item.manga_id is not None])
 
     def scan_codes(unit_id, code):
@@ -514,14 +593,18 @@ def vista_state(session, actor_id):
         ot = getattr(manga, "ot", None) if manga is not None else None
         ot_date = getattr(ot, "fecha", None)
         ot_date = ot_date.isoformat() if ot_date is not None else None
-        units.append({"code": unit.codigo, "codigo": unit.codigo, "codigo_humano": unit.codigo,
-                      "aliases": scan_codes(unit.id, unit.codigo), "cycle_id": str(item.retiro_id),
+        unit_payload = {"code": unit.codigo, "codigo": unit.codigo, "codigo_humano": unit.codigo,
+                      "aliases": scan_codes(unit.id, unit.codigo),
+                      "cycle_id": str(item.retiro_id),
                       "unidad_id": str(unit.id), "articulo_id": unit.articulo_scm_id,
                       "piece": article.nombre, "pieza": article.nombre, "pieza_codigo": piece_sku, "color": color,
                       "color_hex": color_hex,
                       "lot": lote, "status": "available", "estado": "DISPONIBLE", "origins": [],
                       "ot_date": ot_date, "ot_shift": getattr(ot, "turno", None),
-                      "kg_pendiente": f"{Decimal(item.neto_entregado_kg):.3f}", "retiro_id": str(item.retiro_id)})
+                      "kg_pendiente": f"{Decimal(item.neto_entregado_kg):.3f}", "retiro_id": str(item.retiro_id)}
+        if consulted_code is not None:
+            unit_payload["label_id"] = label_ids.get(unit.id)
+        units.append(unit_payload)
     received_unions = [item for item in all_unions if item.estado == "RECIBIDA"]
     receipt_by_union_id = {}
     if received_unions:
@@ -540,12 +623,21 @@ def vista_state(session, actor_id):
                  "operation_id": str(receipt_by_union_id[item.id].operation_id),
                  "origins": [row.unidad_fisica.codigo if row.unidad_fisica else str(row.unidad_fisica_id) for row in item.origenes]}
                 for item in received_unions if item.id in receipt_by_union_id]
-    pending_unions = [item for item in all_unions if item.estado != "RECIBIDA"]
+    if consulted_code is not None:
+        for receipt, item in zip(receipts, [item for item in received_unions if item.id in receipt_by_union_id]):
+            receipt["ciclo"] = item.ciclo
+            receipt["label_id"] = label_ids.get(item.unidad_fisica_id)
+    pending_unions = [item for item in all_unions if item.estado != "RECIBIDA" and item.actor_id == actor_id]
     pending = [_union_payload(item) for item in pending_unions]
+    if consulted_code is not None:
+        for payload, item in zip(pending, pending_unions):
+            payload["aliases"] = scan_codes(item.unidad_fisica_id, item.codigo)
+            payload["label_id"] = label_ids.get(item.unidad_fisica_id)
     for item in pending_unions:
         first_origin = item.origenes[0] if item.origenes else None
-        units.append({"code": item.codigo, "codigo": item.codigo, "codigo_humano": item.codigo,
-                      "aliases": scan_codes(item.unidad_fisica_id, item.codigo), "cycle_id": str(item.id),
+        unit_payload = {"code": item.codigo, "codigo": item.codigo, "codigo_humano": item.codigo,
+                      "aliases": scan_codes(item.unidad_fisica_id, item.codigo),
+                      "cycle_id": str(item.id),
                       "piece": item.articulo.nombre if item.articulo else None,
                       "pieza": item.articulo.nombre if item.articulo else None, "pieza_codigo": item.pieza_color_sku,
                       "color": item.color, "color_hex": _article_color_hex(item.articulo, item.color),
@@ -553,15 +645,157 @@ def vista_state(session, actor_id):
                       "status": "pending", "estado": item.estado,
                       "origins": [row.unidad_fisica.codigo if row.unidad_fisica else str(row.unidad_fisica_id) for row in item.origenes],
                       "ot_date": first_origin.ot_date if first_origin else None,
-                      "ot_shift": first_origin.ot_shift if first_origin else None})
-    return {"units": units, "receipts": receipts, "pending_unions": pending}
+                      "ot_shift": first_origin.ot_shift if first_origin else None}
+        if consulted_code is not None:
+            unit_payload["label_id"] = label_ids.get(item.unidad_fisica_id)
+        units.append(unit_payload)
+    payload = {"units": units, "receipts": receipts, "pending_unions": pending}
+    if consulted_code is not None:
+        payload["resolved_code"] = resolved_code
+    return payload
+
+
+def _pending_union_state(session, actor_id):
+    """Load only pending unions for the Mesa recovery view.
+
+    This intentionally does not join live returnable units or receipt history:
+    a pending recovery must not materialize the legacy catalogue.
+    """
+    require_return_actor(session, actor_id)
+    unions = session.scalars(
+        select(ScmMesaRetornoUnion)
+        .options(
+            lazyload("*"),
+            selectinload(ScmMesaRetornoUnion.articulo)
+            .selectinload(ScmArticulo.pieza_color)
+            .selectinload(ScmArticuloPiezaColor.pieza_color)
+            .selectinload(PiezaColor.color_produccion_rel),
+            selectinload(ScmMesaRetornoUnion.origenes)
+            .selectinload(ScmMesaRetornoOrigen.unidad_fisica),
+        )
+        .where(ScmMesaRetornoUnion.estado != "RECIBIDA", ScmMesaRetornoUnion.actor_id == actor_id)
+        .order_by(
+            ScmMesaRetornoUnion.created_at.desc(),
+            ScmMesaRetornoUnion.ciclo.desc(),
+            ScmMesaRetornoUnion.id.desc(),
+        )
+    ).all()
+    pending = [_union_payload(item) for item in unions]
+    return {"units": [], "receipts": [], "pending_unions": pending}
+
+
+def _receipt_payload(receipt, *, aliases=None, can_reprint):
+    union = receipt.union
+    origin_rows = list(union.origenes or [])
+    origin_codes = [row.unidad_fisica.codigo if row.unidad_fisica else str(row.unidad_fisica_id)
+                    for row in origin_rows]
+    origin_details = [{"code": row.unidad_fisica.codigo if row.unidad_fisica else None,
+                       "unidad_id": str(row.unidad_fisica_id),
+                       "retiro_id": str(row.retiro_id) if row.retiro_id else None,
+                       "lote_id": row.lote_id, "lote": row.lote_snapshot,
+                       "ot_date": row.ot_date, "ot_shift": row.ot_shift,
+                       "neto_retirado": _fmt(row.neto_retirado_kg),
+                       "estado": row.estado} for row in origin_rows]
+    contexto = {
+        "piece": union.articulo.nombre if union.articulo else None,
+        "pieza": union.articulo.nombre if union.articulo else None,
+        "pieza_codigo": union.pieza_color_sku, "color": union.color,
+        "color_hex": _article_color_hex(union.articulo, union.color),
+        "origins": origin_codes,
+        "origenes": origin_details,
+    }
+    return {
+        "code": union.codigo, "codigo": union.codigo, "cycle_id": union.ciclo,
+        "aliases": list(dict.fromkeys([union.codigo, *(aliases or [])])),
+        "piece": union.articulo.nombre if union.articulo else None,
+        "pieza": union.articulo.nombre if union.articulo else None,
+        "pieza_codigo": union.pieza_color_sku, "color": union.color,
+        "color_hex": _article_color_hex(union.articulo, union.color),
+        "net_kg": _fmt(receipt.neto_kg), "neto": _fmt(receipt.neto_kg),
+        "created_at": _iso(receipt.created_at), "id": str(union.id),
+        "receipt_id": str(receipt.id), "operation_id": str(receipt.operation_id),
+        "origins": origin_codes, "origenes": contexto["origenes"],
+        "contexto": contexto, "can_reprint": bool(can_reprint),
+    }
+
+
+def _historical_receipts_state(session, actor_id, *, page, per_page):
+    """Read a bounded receipt page and compare it to the current cycle in SQL."""
+    require_return_actor(session, actor_id)
+    rows = session.scalars(
+        select(ScmMesaRetornoRecibo)
+        .options(
+            lazyload("*"),
+            selectinload(ScmMesaRetornoRecibo.union)
+            .selectinload(ScmMesaRetornoUnion.articulo)
+            .selectinload(ScmArticulo.pieza_color)
+            .selectinload(ScmArticuloPiezaColor.pieza_color)
+            .selectinload(PiezaColor.color_produccion_rel),
+            selectinload(ScmMesaRetornoRecibo.union)
+            .selectinload(ScmMesaRetornoUnion.origenes)
+            .selectinload(ScmMesaRetornoOrigen.unidad_fisica),
+        )
+        .order_by(ScmMesaRetornoRecibo.created_at.desc(), ScmMesaRetornoRecibo.id.desc())
+        .offset((page - 1) * per_page)
+        .limit(per_page + 1)
+    ).all()
+    has_more = len(rows) > per_page
+    rows = rows[:per_page]
+    codes = {row.union.codigo for row in rows if row.union is not None}
+    current_ids = set()
+    if codes:
+        latest_cycle = (
+            select(
+                ScmMesaRetornoUnion.codigo.label("codigo"),
+                func.max(ScmMesaRetornoUnion.ciclo).label("ciclo"),
+            )
+            .where(ScmMesaRetornoUnion.codigo.in_(codes))
+            .group_by(ScmMesaRetornoUnion.codigo)
+            .subquery()
+        )
+        current_ids = set(session.scalars(
+            select(ScmMesaRetornoUnion.id)
+            .join(latest_cycle, and_(
+                ScmMesaRetornoUnion.codigo == latest_cycle.c.codigo,
+                ScmMesaRetornoUnion.ciclo == latest_cycle.c.ciclo,
+            ))
+            .where(ScmMesaRetornoUnion.estado == "RECIBIDA")
+        ).all())
+    aliases = _aliases_by_unit(session, {row.union.unidad_fisica_id for row in rows if row.union is not None})
+    receipts = [
+        _receipt_payload(
+            row, aliases=aliases.get(row.union.unidad_fisica_id),
+            can_reprint=row.union is not None and row.union.id in current_ids,
+        )
+        for row in rows if row.union is not None
+    ]
+    return {
+        "units": [], "pending_unions": [], "receipts": receipts,
+        "page": page, "per_page": per_page, "has_more": has_more,
+    }
+
+
+def vista_state(session, actor_id, consultado=None, *, vista=None, page=1, per_page=20):
+    """Read station state, preserving the legacy shape when no view is given."""
+    if vista is None:
+        return _vista_state_legacy(session, actor_id, consultado=consultado)
+    if vista == "uniones-pendientes":
+        return _pending_union_state(session, actor_id)
+    if vista == "historial":
+        return _historical_receipts_state(session, actor_id, page=page, per_page=per_page)
+    raise ScmServiceError("INVALID_VIEW", "La vista solicitada no existe.", status_code=400)
 
 
 def label(session, actor_id, codigo):
-    _mesa_actor(session, actor_id)
+    require_return_actor(session, actor_id)
     code = _text(codigo, "codigo")
     pending = session.scalar(select(ScmMesaRetornoUnion).where(ScmMesaRetornoUnion.codigo == code).order_by(ScmMesaRetornoUnion.ciclo.desc()))
     if pending is not None:
+        if pending.estado != "RECIBIDA" and pending.actor_id != actor_id:
+            raise ScmServiceError(
+                "RETURN_OTHER_STATION", "La etiqueta de esta unión pendiente corresponde a la estación que la creó.",
+                status_code=409,
+            )
         latest_receipt = session.scalar(select(ScmMesaRetornoRecibo).where(
             ScmMesaRetornoRecibo.union_id == pending.id,
         ).order_by(ScmMesaRetornoRecibo.created_at.desc()).limit(1))
@@ -597,9 +831,9 @@ def label(session, actor_id, codigo):
 
 
 def _create_union(session, actor_id, station_id, data, operation_id):
-    actor = _mesa_actor(session, actor_id)
+    actor = require_return_actor(session, actor_id)
     acquire_kg_productive_write_lock(session)
-    station_value = _assert_station(session, station_id)
+    station_value = _assert_station(session, station_id, actor)
     origins = _origin_items(data)
     if len(origins) < 2:
         raise ScmServiceError("ORIGINS_REQUIRED", "Escanea al menos dos mangas para unirlas.", status_code=422)
@@ -695,9 +929,9 @@ def _capture_values(data, union):
 
 
 def _receive(session, actor_id, station_id, data, operation_id):
-    actor = _mesa_actor(session, actor_id)
+    actor = require_return_actor(session, actor_id)
     acquire_kg_productive_write_lock(session)
-    station_value = _assert_station(session, station_id)
+    station_value = _assert_station(session, station_id, actor)
     code = _text(data.get("codigo") or data.get("code") or data.get("codigo_retorno"), "codigo")
     label_id = _source_label_id(data)
     union = session.scalar(select(ScmMesaRetornoUnion).where(ScmMesaRetornoUnion.codigo == code).order_by(ScmMesaRetornoUnion.ciclo.desc()).with_for_update())
@@ -719,6 +953,13 @@ def _receive(session, actor_id, station_id, data, operation_id):
     marker.codigo = code
     capture_target = union if union is not None else marker
     token, base, measured, gross, tare, net, captured_at = _capture_values(data, capture_target)
+    capture = data["captura"]
+    reading_id = capture.get("reading_id")
+    if actor.codigo == "ESTACION-1-INV" and (
+        base != "NT" or capture.get("source") != "PESAJE-PLANTA-01/shared-read-only" or capture.get("purpose") != "RETORNO"
+        or not isinstance(reading_id, str) or not reading_id.strip() or len(reading_id) > 160
+    ):
+        raise ScmServiceError("CAPTURE_INVALID", "Retornos de Estación 1 requiere un neto identificado por la balanza de Producción.", status_code=422)
     if data.get("net_kg") is not None and _decimal(data.get("net_kg"), "net_kg", positive=True) != net:
         raise ScmServiceError("CAPTURE_WEIGHT_CONFLICT", "net_kg no coincide con la captura atestada.", status_code=409)
     op_id, replay, status = _operation(session, operation_id, "POST /receive", actor.id,
@@ -787,8 +1028,9 @@ def _receive(session, actor_id, station_id, data, operation_id):
         session.flush()
     balance.cantidad_fisica_kg = Decimal(balance.cantidad_fisica_kg or 0) + net
     balance.version += 1
+    station_number = RETURN_ACCOUNTS[actor.codigo].removeprefix("ESTACION-")
     movement = ScmMovimientoInventarioKg(saldo_id=balance.id, tipo="RETORNO_ENTRADA", cantidad_delta_kg=net,
-        saldo_fisico_resultante_kg=balance.cantidad_fisica_kg, motivo="Retorno Mesa Estación 2 medido",
+        saldo_fisico_resultante_kg=balance.cantidad_fisica_kg, motivo=f"Retorno Mesa Estación {station_number} medido",
         referencia_tipo="MESA_RETORNO", referencia_id=str(union.id), actor_id=actor.id, operation_id=op_id,
         projection_sha256=_hash({"union": str(union.id), "token": token}), peso_neto_snapshot_kg=net,
         pesada_at_snapshot=captured_at, fuente_tipo="RETORNO_MESA", atributo_proceso="PROCESO")
@@ -809,7 +1051,7 @@ def _receive(session, actor_id, station_id, data, operation_id):
     unit.version += 1
     union.estado, union.bruto_kg, union.tara_kg, union.neto_kg = "RECIBIDA", gross, tare, net
     union.captura_token, union.captura_base, union.captura_at = token, base, captured_at
-    union.captura_reading_id = str(data.get("reading_id") or capture_id(token))
+    union.captura_reading_id = str(reading_id or data.get("reading_id") or capture_id(token))
     union.captura_payload_hash = _hash(data.get("captura"))
     union.movimiento_id, union.existencia_id = movement.id, existence.id
     for origin in union.origenes:

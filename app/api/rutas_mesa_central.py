@@ -2,6 +2,7 @@
 import hashlib
 import hmac
 import os
+import re
 from uuid import UUID
 
 from flask import Blueprint, g, jsonify, request
@@ -20,12 +21,10 @@ _STATION_PROFILES = {
     "MESA-ESTACION-1": {
         "actor_code": "ESTACION-1-INV",
         "station_identity": "ESTACION-1",
-        "inventory_only": True,
     },
     "MESA-ESTACION-2": {
         "actor_code": "ESTACION-2",
         "station_identity": "ESTACION-2",
-        "inventory_only": False,
     },
 }
 _INVENTORY_FLAG = "SCM_MESA_INVENTARIO_HABILITADO"
@@ -35,6 +34,87 @@ _RETURNS_CLOSED_MESSAGE = (
     "Los retornos de Mesa están cerrados por configuración; "
     "verifica SCM_MESA_RETORNOS_HABILITADOS antes de reintentar."
 )
+_MAX_PAGE = 2_147_483_647
+_ASCII_INTEGER = re.compile(r"^[0-9]+$")
+
+
+def _inventory_state_query():
+    """Parse the demand-loaded inventory contract without silent fallbacks."""
+    args = request.args
+    known = {"vista", "codigo", "sesion_id", "zona"}
+    unknown = set(args) - known
+    if unknown:
+        raise ScmServiceError("INVALID_STATE_QUERY", "La consulta de estado contiene parámetros no reconocidos.", status_code=400)
+
+    def one(name):
+        values = args.getlist(name)
+        if len(values) > 1:
+            raise ScmServiceError("DUPLICATE_PARAMETER", f"El parámetro {name} no puede repetirse.", status_code=400)
+        return values[0] if values else None
+
+    view = one("vista")
+    code = one("codigo")
+    session_id = one("sesion_id")
+    zone = one("zona")
+    if view not in (None, "resumen", "articulos", "pendientes"):
+        raise ScmServiceError("INVALID_VIEW", "La vista solicitada no existe.", status_code=400)
+    if view is not None:
+        if code is not None or session_id is not None or zone is not None:
+            raise ScmServiceError("INVALID_STATE_QUERY", "vista no se puede mezclar con una identidad escaneada.", status_code=400)
+        return view, None, None, None
+    if code is None:
+        if session_id is not None or zone is not None:
+            raise ScmServiceError("INVALID_STATE_QUERY", "sesion_id y zona requieren codigo.", status_code=400)
+        return None, None, None, None
+    if (session_id is None) != (zone is None):
+        raise ScmServiceError("INVALID_STATE_QUERY", "sesion_id y zona deben enviarse juntos.", status_code=400)
+    return None, code, session_id, zone
+
+
+def _state_query():
+    """Validate state views without silently falling back to legacy reads."""
+    args = request.args
+    known = {"vista", "codigo", "page", "per_page"}
+    unknown = set(args) - known
+    if unknown:
+        raise ScmServiceError("INVALID_STATE_QUERY", "La consulta de estado contiene parámetros no reconocidos.", status_code=400)
+
+    def one(name):
+        values = args.getlist(name)
+        if len(values) > 1:
+            raise ScmServiceError("DUPLICATE_PARAMETER", f"El parámetro {name} no puede repetirse.", status_code=400)
+        return values[0] if values else None
+
+    view = one("vista")
+    code = one("codigo")
+    raw_page = one("page")
+    raw_per_page = one("per_page")
+    if view not in (None, "uniones-pendientes", "historial"):
+        raise ScmServiceError("INVALID_VIEW", "La vista solicitada no existe.", status_code=400)
+    if view is None:
+        if raw_page is not None or raw_per_page is not None:
+            raise ScmServiceError("INVALID_STATE_QUERY", "page y per_page sólo aplican a historial.", status_code=400)
+    elif view == "uniones-pendientes":
+        if code is not None or raw_page is not None or raw_per_page is not None:
+            raise ScmServiceError("INVALID_STATE_QUERY", "uniones-pendientes no admite código ni paginación.", status_code=400)
+    elif code is not None:
+        raise ScmServiceError("INVALID_STATE_QUERY", "historial no admite codigo; consulte el historial paginado.", status_code=400)
+
+    def integer(name, raw, default, minimum, maximum=None):
+        if raw is None:
+            return default
+        if not _ASCII_INTEGER.fullmatch(raw):
+            raise ScmServiceError("INVALID_PAGINATION", f"{name} debe ser entero.", status_code=400)
+        try:
+            value = int(raw)
+        except (TypeError, ValueError, OverflowError):
+            raise ScmServiceError("INVALID_PAGINATION", f"{name} debe ser entero.", status_code=400)
+        if value < minimum or (maximum is not None and value > maximum):
+            bound = f" entre {minimum} y {maximum}" if maximum is not None else f" >= {minimum}"
+            raise ScmServiceError("INVALID_PAGINATION", f"{name} debe ser{bound}.", status_code=400)
+        return value
+
+    return view, code, integer("page", raw_page, 1, 1, _MAX_PAGE), integer("per_page", raw_per_page, 20, 1, 50)
 
 
 def _returns_enabled():
@@ -93,7 +173,6 @@ def authenticate_device():
     g.mesa_station_id = station.station_id
     g.mesa_station_code = station.codigo
     g.mesa_station_identity = profile["station_identity"]
-    g.mesa_inventory_only = profile["inventory_only"]
 
 
 @mesa_bp.errorhandler(ScmServiceError)
@@ -108,21 +187,39 @@ def mesa_operation(operation):
     from app.services import scm_mesa_returns as returns
 
     path = "/" + operation
-    if getattr(g, "mesa_inventory_only", False) and not _e1_inventory_route_allowed(path, request.method):
-        return jsonify(error="La cuenta de esta estación solo puede operar Inventario de Mesa."), 403
+    if g.mesa_station_identity == "ESTACION-1" and not _e1_inventory_route_allowed(path, request.method):
+        return_read = request.method == "GET" and (
+            path == "/state" or re.fullmatch(r"/retornos/etiqueta/[^/]+", path)
+        )
+        return_write = request.method == "POST" and path in ("/receive", "/unions")
+        if not (return_read or return_write):
+            return jsonify(error="Operación fuera del perfil de Estación 1."), 403
+        returns.require_return_actor(db.session, g.mesa_actor_id)
     if request.method == "GET":
         if path == "/state":
-            payload = returns.vista_state(db.session, g.mesa_actor_id)
+            vista, codigo, page, per_page = _state_query()
+            payload = returns.vista_state(
+                db.session, g.mesa_actor_id, consultado=codigo,
+                vista=vista, page=page, per_page=per_page,
+            )
             enabled = _returns_enabled()
             payload["retornos_habilitados"] = enabled
             payload["retornos_mensaje"] = None if enabled else _RETURNS_CLOSED_MESSAGE
             return jsonify(payload)
         if path == "/inventario/estado":
-            vista = request.args.get("vista")
+            vista, codigo, sesion_id, zona = _inventory_state_query()
+            if vista == "resumen":
+                return jsonify(inventory.vista_state_resumen(db.session, g.mesa_actor_id))
+            if vista == "articulos":
+                return jsonify(inventory.vista_state_articulos(db.session, g.mesa_actor_id))
             if vista == "pendientes":
                 return jsonify(inventory.vista_state_pendientes(db.session, g.mesa_actor_id))
-            if vista is not None:
-                raise ScmServiceError("INVALID_VIEW", "La vista solicitada no existe.", status_code=400)
+            if codigo is not None:
+                return jsonify(inventory.vista_state_identidad(
+                    db.session, g.mesa_actor_id, codigo,
+                    sesion_id=sesion_id, zona=zona,
+                    station_id=g.mesa_station_identity,
+                ))
             return jsonify(inventory.vista_state(db.session, g.mesa_actor_id))
         if path == "/inventario/sesiones-repesaje":
             return jsonify(inventory.vista_sesiones_repesaje(db.session, g.mesa_actor_id))

@@ -18,7 +18,7 @@ from decimal import Decimal, InvalidOperation
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import and_, func, or_, select
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import load_only, selectinload
 
 from app.extensions import db
 from app.models.scm_articulos import ScmArticulo, ScmArticuloPiezaColor
@@ -1416,7 +1416,14 @@ def vista_sesiones_repesaje(session, actor_id):
         or "PIEZA_COLOR" not in scope["classes"].get(location.almacen_id, set())
     ):
         raise ScmServiceError("LOCATION_NOT_FOUND", "La cuenta no tiene ámbito de piezas en PRODUCCION_KG.", status_code=404)
-    query = select(ScmMesaInventarioSesion).where(
+    query = select(ScmMesaInventarioSesion).options(load_only(
+        ScmMesaInventarioSesion.id,
+        ScmMesaInventarioSesion.nombre,
+        ScmMesaInventarioSesion.estado,
+        ScmMesaInventarioSesion.zona_id,
+        ScmMesaInventarioSesion.piezas_json,
+        ScmMesaInventarioSesion.created_at,
+    )).where(
         ScmMesaInventarioSesion.nombre.is_not(None),
         ScmMesaInventarioSesion.estado == "ABIERTA",
     )
@@ -2638,6 +2645,146 @@ def vista_state(session, actor_id):
     return _state(session)
 
 
+def _identity_article_payload(article):
+    if article is None:
+        return None
+    return {
+        "id": str(article.id),
+        "codigo": article.codigo,
+        "nombre": next(iter(sorted(_piece_names(article))), article.nombre),
+        "nombre_color": article.nombre,
+        "color": _article_color(article),
+        "color_hex": _article_color_hex(article),
+    }
+
+
+def _identity_shadow(session, raw_code, unit):
+    """Resolve an existing Mesa shadow without materialising a new one."""
+    shadow = session.scalar(select(ScmMesaInventarioManga).where(
+        ScmMesaInventarioManga.codigo == raw_code,
+    ))
+    if shadow is not None:
+        return shadow
+    if unit is None:
+        return None
+    return session.scalar(select(ScmMesaInventarioManga).where(
+        ScmMesaInventarioManga.unidad_fisica_id == unit.id,
+    ))
+
+
+def _identity_unit(session, raw_code):
+    """Resolve a scan for the read-only identity endpoint.
+
+    ``_manga_by_code`` is intentionally not used here: it creates a
+    MesaInventarioManga row for a production identity that has not yet been
+    scanned.  The demand-loaded endpoint must remain a pure lookup.
+    """
+    value = _text(raw_code, "codigo", max_length=512)
+    if value.lstrip().startswith("{"):
+        try:
+            parsed = json.loads(value)
+        except (TypeError, ValueError, json.JSONDecodeError) as error:
+            raise ScmServiceError("QR_INVALID", "El QR no contiene una identidad válida.", status_code=422) from error
+        if not isinstance(parsed, dict) or parsed.get("v") != 1 or not parsed.get("label_id"):
+            raise ScmServiceError("QR_INVALID", "El QR no contiene una identidad válida.", status_code=422)
+        try:
+            uuid.UUID(str(parsed["label_id"]))
+        except (TypeError, ValueError, AttributeError) as error:
+            raise ScmServiceError("QR_INVALID", "El QR no contiene una identidad válida.", status_code=422) from error
+    if value.upper().startswith("L1|"):
+        try:
+            uuid.UUID(value[3:].strip())
+        except (TypeError, ValueError):
+            raise ScmServiceError("QR_INVALID", "El QR L1 no contiene una identidad válida.", status_code=422)
+    unit = _resolve_unit(session, value)
+    if unit is None and not value.lstrip().startswith("{") and not value.upper().startswith("L1|"):
+        unit = _resolve_unit(session, value.upper())
+    shadow = _identity_shadow(session, value, unit)
+    if unit is None and shadow is not None and shadow.unidad_fisica_id:
+        unit = session.get(ScmUnidadFisicaKg, shadow.unidad_fisica_id)
+    if unit is None and shadow is None:
+        raise ScmServiceError("QR_NOT_FOUND", "El QR o código no corresponde a una identidad global.", status_code=404)
+    return value, unit, shadow
+
+
+def _identity_movements(session, shadow):
+    if shadow is None:
+        return []
+    item = session.scalar(select(ScmMesaInventarioMovimiento).where(
+        ScmMesaInventarioMovimiento.manga_id == shadow.id,
+        ScmMesaInventarioMovimiento.tipo.in_(("ALTA_INVENTARIO", "REINGRESO")),
+    ).order_by(ScmMesaInventarioMovimiento.created_at.desc(), ScmMesaInventarioMovimiento.id.desc()).limit(1))
+    if item is None:
+        return []
+    return [{
+        "id": str(item.id), "codigo": shadow.codigo, "tipo": item.tipo,
+        "delta": _fmt(item.delta_kg), "motivo": item.motivo,
+        "vinculo_baja": str(item.vinculo_baja_id) if item.vinculo_baja_id else None,
+        "kardex_movimiento_id": str(item.kardex_movimiento_id) if item.kardex_movimiento_id else None,
+    }]
+
+
+def vista_state_identidad(session, actor_id, raw_code, *, sesion_id=None, zona=None, station_id=None):
+    """Return the bounded, read-only state for one scanned identity."""
+    actor = _actor(session, actor_id, "INVENTARIO_VER")
+    value, unit, shadow = _identity_unit(session, raw_code)
+    code = unit.codigo if unit is not None else shadow.codigo
+    article = session.get(ScmArticulo, unit.articulo_scm_id if unit is not None else shadow.articulo_id)
+    reappeared = bool(shadow is not None and shadow.id in _reappeared_manga_ids(session, [shadow]))
+    manga_payload = _manga_payload(
+        shadow, unit_qr_value(session, unit), reaparecida=reappeared,
+    ) if shadow is not None else None
+    pending = [manga_payload] if shadow is not None and shadow.estado in {
+        "PENDIENTE_PESAJE", "PESADA_PENDIENTE_CONFIRMACION",
+    } else []
+    result = {
+        "codigo_resuelto": code,
+        "mangas": [manga_payload] if manga_payload is not None else [],
+        "pendientes": pending,
+        "preetiquetas": [],
+        "movimientos": _identity_movements(session, shadow),
+        "articulos": [payload] if (payload := _identity_article_payload(article)) is not None else [],
+        "zonas": (
+            [{"id": shadow.zona_hallazgo, "nombre": ZONE_NAMES.get(shadow.zona_hallazgo, shadow.zona_hallazgo)}]
+            if shadow is not None and shadow.zona_hallazgo
+            else ([{"id": zona, "nombre": ZONE_NAMES.get(zona, zona)}] if zona else [])
+        ),
+    }
+    # Keep the station candidate as the single authority for contextual
+    # reweigh checks. Pending shadows are not candidates; otherwise even a
+    # stale/custodied/reserved identity is revalidated so its conflict is
+    # returned instead of being silently treated as a new request.
+    if sesion_id is not None and zona is not None and not pending:
+        candidate_value = value if value.lstrip().startswith("{") or value.upper().startswith("L1|") else code
+        candidate = candidato_repesaje(
+            session, actor.id,
+            {"codigo": candidate_value, "sesion_id": sesion_id, "zona": zona},
+            station_id=station_id,
+        )
+        # The standalone POST retains its historical session-variant context;
+        # the identity GET only needs the selected candidate.
+        candidate.pop("variantes", None)
+        result["candidato"] = candidate
+    return result
+
+
+def vista_state_resumen(session, actor_id):
+    _actor(session, actor_id, "INVENTARIO_VER")
+    count = session.scalar(select(func.count(ScmMesaInventarioManga.id)).where(
+        ScmMesaInventarioManga.estado == "PENDIENTE_PESAJE",
+        ScmMesaInventarioManga.neto_kg.is_(None),
+    ))
+    return {"por_pesar": int(count or 0)}
+
+
+def vista_state_articulos(session, actor_id):
+    _actor(session, actor_id, "INVENTARIO_VER")
+    return {
+        "articulos": _catalogo_conteo(session),
+        "zonas": [{"id": key, "nombre": name} for key, name in ZONES],
+    }
+
+
 def vista_state_pendientes(session, actor_id):
     """Return only the pending projection for the station alert badge."""
     _actor(session, actor_id, "INVENTARIO_VER")
@@ -3517,6 +3664,7 @@ def dispatch(session, actor_id, method, path, data=None, operation_id=None, *, s
 
 __all__ = [
     "dispatch", "label", "vista_state", "vista_state_conteo",
+    "vista_state_identidad", "vista_state_resumen", "vista_state_articulos",
     "vista_state_revision", "vista_revision_sesiones", "vista_revision_sesion",
     "vista_sesiones_repesaje", "candidato_repesaje", "repesaje_etiqueta",
     "ZONES", "STATION_ID",
