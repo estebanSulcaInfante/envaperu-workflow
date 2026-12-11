@@ -170,13 +170,15 @@ def test_station_cannot_approve_revision_even_when_account_has_adjust_capability
     assert response.get_json()["error"]["code"] == "STATION_APPROVAL_FORBIDDEN"
 
 
-def test_central_pending_view_uses_small_projection_without_full_state(http_app):
+@pytest.mark.parametrize("station_identity", ["ESTACION-1", "ESTACION-2"])
+def test_central_pending_view_uses_small_projection_without_full_state(http_app, station_identity):
     from flask import g
 
     with patch("app.services.scm_mesa_inventory.vista_state_pendientes", return_value={"pendientes": [{"codigo": "P-1"}]}) as pending, \
             patch("app.services.scm_mesa_inventory.vista_state") as full:
         with http_app.test_request_context("/mesa/inventario/estado?vista=pendientes"):
             g.mesa_actor_id = 73
+            g.mesa_station_identity = station_identity
             response = mesa_operation("inventario/estado")
         assert response.get_json() == {"pendientes": [{"codigo": "P-1"}]}
         assert pending.call_args.args[1] == 73
