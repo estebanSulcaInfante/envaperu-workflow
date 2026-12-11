@@ -15,7 +15,7 @@ import uuid
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 
-from sqlalchemy import case, func, or_, select
+from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.orm import lazyload, selectinload
 
 from app.extensions import db
@@ -436,6 +436,18 @@ def _origin_items(data):
 
 
 def _union_payload(value):
+    origin_payload = [{"code": row.unidad_fisica.codigo if row.unidad_fisica else None,
+                       "unidad_id": str(row.unidad_fisica_id), "retiro_id": str(row.retiro_id) if row.retiro_id else None,
+                       "lote_id": row.lote_id, "lote": row.lote_snapshot,
+                       "ot_date": row.ot_date, "ot_shift": row.ot_shift,
+                       "neto_retirado": _fmt(row.neto_retirado_kg),
+                       "estado": row.estado} for row in value.origenes]
+    origin_codes = [item["code"] or item["unidad_id"] for item in origin_payload]
+    contexto = {"piece": value.articulo.nombre if value.articulo else None,
+                "pieza": value.articulo.nombre if value.articulo else None,
+                "pieza_codigo": value.pieza_color_sku, "color": value.color,
+                "color_hex": _article_color_hex(value.articulo, value.color),
+                "origins": origin_codes, "origenes": origin_payload}
     return {
         "id": str(value.id), "code": value.codigo, "codigo": value.codigo, "ciclo": value.ciclo, "estado": value.estado,
         "union_operation_id": str(value.operation_id),
@@ -444,11 +456,7 @@ def _union_payload(value):
         "color": value.color, "color_hex": _article_color_hex(value.articulo, value.color), "zona": value.zona_hallazgo,
         "bruto": _fmt(value.bruto_kg), "tara": _fmt(value.tara_kg), "neto": _fmt(value.neto_kg),
         "unidad_id": str(value.unidad_fisica_id),
-        "origenes": [{"code": row.unidad_fisica.codigo if row.unidad_fisica else None, "unidad_id": str(row.unidad_fisica_id), "retiro_id": str(row.retiro_id) if row.retiro_id else None,
-                      "lote_id": row.lote_id, "lote": row.lote_snapshot,
-                      "ot_date": row.ot_date, "ot_shift": row.ot_shift,
-                      "neto_retirado": _fmt(row.neto_retirado_kg),
-                      "estado": row.estado} for row in value.origenes],
+        "origenes": origin_payload, "origins": origin_codes, "contexto": contexto,
         "net_kg": _fmt(value.neto_kg),
         "created_at": _iso(value.created_at),
         "movimiento_id": str(value.movimiento_id) if value.movimiento_id else None,
@@ -464,7 +472,7 @@ def _unit_label_payload(value, article=None):
             "zona": None, "neto": _fmt(measured), "bruto": None, "tara": None}
 
 
-def vista_state(session, actor_id, consultado=None):
+def _vista_state_legacy(session, actor_id, consultado=None):
     """Read-only station state: returnable units and received receipts."""
     _mesa_actor(session, actor_id)
     consulted_code = _text(consultado, "codigo") if consultado is not None else None
@@ -630,6 +638,137 @@ def vista_state(session, actor_id, consultado=None):
     if consulted_code is not None:
         payload["resolved_code"] = resolved_code
     return payload
+
+
+def _pending_union_state(session, actor_id):
+    """Load only pending unions for the Mesa recovery view.
+
+    This intentionally does not join live returnable units or receipt history:
+    a pending recovery must not materialize the legacy catalogue.
+    """
+    _mesa_actor(session, actor_id)
+    unions = session.scalars(
+        select(ScmMesaRetornoUnion)
+        .options(
+            lazyload("*"),
+            selectinload(ScmMesaRetornoUnion.articulo)
+            .selectinload(ScmArticulo.pieza_color)
+            .selectinload(ScmArticuloPiezaColor.pieza_color)
+            .selectinload(PiezaColor.color_produccion_rel),
+            selectinload(ScmMesaRetornoUnion.origenes)
+            .selectinload(ScmMesaRetornoOrigen.unidad_fisica),
+        )
+        .where(ScmMesaRetornoUnion.estado != "RECIBIDA")
+        .order_by(
+            ScmMesaRetornoUnion.created_at.desc(),
+            ScmMesaRetornoUnion.ciclo.desc(),
+            ScmMesaRetornoUnion.id.desc(),
+        )
+    ).all()
+    pending = [_union_payload(item) for item in unions]
+    return {"units": [], "receipts": [], "pending_unions": pending}
+
+
+def _receipt_payload(receipt, *, aliases=None, can_reprint):
+    union = receipt.union
+    origin_rows = list(union.origenes or [])
+    origin_codes = [row.unidad_fisica.codigo if row.unidad_fisica else str(row.unidad_fisica_id)
+                    for row in origin_rows]
+    origin_details = [{"code": row.unidad_fisica.codigo if row.unidad_fisica else None,
+                       "unidad_id": str(row.unidad_fisica_id),
+                       "retiro_id": str(row.retiro_id) if row.retiro_id else None,
+                       "lote_id": row.lote_id, "lote": row.lote_snapshot,
+                       "ot_date": row.ot_date, "ot_shift": row.ot_shift,
+                       "neto_retirado": _fmt(row.neto_retirado_kg),
+                       "estado": row.estado} for row in origin_rows]
+    contexto = {
+        "piece": union.articulo.nombre if union.articulo else None,
+        "pieza": union.articulo.nombre if union.articulo else None,
+        "pieza_codigo": union.pieza_color_sku, "color": union.color,
+        "color_hex": _article_color_hex(union.articulo, union.color),
+        "origins": origin_codes,
+        "origenes": origin_details,
+    }
+    return {
+        "code": union.codigo, "codigo": union.codigo, "cycle_id": union.ciclo,
+        "aliases": list(dict.fromkeys([union.codigo, *(aliases or [])])),
+        "piece": union.articulo.nombre if union.articulo else None,
+        "pieza": union.articulo.nombre if union.articulo else None,
+        "pieza_codigo": union.pieza_color_sku, "color": union.color,
+        "color_hex": _article_color_hex(union.articulo, union.color),
+        "net_kg": _fmt(receipt.neto_kg), "neto": _fmt(receipt.neto_kg),
+        "created_at": _iso(receipt.created_at), "id": str(union.id),
+        "receipt_id": str(receipt.id), "operation_id": str(receipt.operation_id),
+        "origins": origin_codes, "origenes": contexto["origenes"],
+        "contexto": contexto, "can_reprint": bool(can_reprint),
+    }
+
+
+def _historical_receipts_state(session, actor_id, *, page, per_page):
+    """Read a bounded receipt page and compare it to the current cycle in SQL."""
+    _mesa_actor(session, actor_id)
+    rows = session.scalars(
+        select(ScmMesaRetornoRecibo)
+        .options(
+            lazyload("*"),
+            selectinload(ScmMesaRetornoRecibo.union)
+            .selectinload(ScmMesaRetornoUnion.articulo)
+            .selectinload(ScmArticulo.pieza_color)
+            .selectinload(ScmArticuloPiezaColor.pieza_color)
+            .selectinload(PiezaColor.color_produccion_rel),
+            selectinload(ScmMesaRetornoRecibo.union)
+            .selectinload(ScmMesaRetornoUnion.origenes)
+            .selectinload(ScmMesaRetornoOrigen.unidad_fisica),
+        )
+        .order_by(ScmMesaRetornoRecibo.created_at.desc(), ScmMesaRetornoRecibo.id.desc())
+        .offset((page - 1) * per_page)
+        .limit(per_page + 1)
+    ).all()
+    has_more = len(rows) > per_page
+    rows = rows[:per_page]
+    codes = {row.union.codigo for row in rows if row.union is not None}
+    current_ids = set()
+    if codes:
+        latest_cycle = (
+            select(
+                ScmMesaRetornoUnion.codigo.label("codigo"),
+                func.max(ScmMesaRetornoUnion.ciclo).label("ciclo"),
+            )
+            .where(ScmMesaRetornoUnion.codigo.in_(codes))
+            .group_by(ScmMesaRetornoUnion.codigo)
+            .subquery()
+        )
+        current_ids = set(session.scalars(
+            select(ScmMesaRetornoUnion.id)
+            .join(latest_cycle, and_(
+                ScmMesaRetornoUnion.codigo == latest_cycle.c.codigo,
+                ScmMesaRetornoUnion.ciclo == latest_cycle.c.ciclo,
+            ))
+            .where(ScmMesaRetornoUnion.estado == "RECIBIDA")
+        ).all())
+    aliases = _aliases_by_unit(session, {row.union.unidad_fisica_id for row in rows if row.union is not None})
+    receipts = [
+        _receipt_payload(
+            row, aliases=aliases.get(row.union.unidad_fisica_id),
+            can_reprint=row.union is not None and row.union.id in current_ids,
+        )
+        for row in rows if row.union is not None
+    ]
+    return {
+        "units": [], "pending_unions": [], "receipts": receipts,
+        "page": page, "per_page": per_page, "has_more": has_more,
+    }
+
+
+def vista_state(session, actor_id, consultado=None, *, vista=None, page=1, per_page=20):
+    """Read station state, preserving the legacy shape when no view is given."""
+    if vista is None:
+        return _vista_state_legacy(session, actor_id, consultado=consultado)
+    if vista == "uniones-pendientes":
+        return _pending_union_state(session, actor_id)
+    if vista == "historial":
+        return _historical_receipts_state(session, actor_id, page=page, per_page=per_page)
+    raise ScmServiceError("INVALID_VIEW", "La vista solicitada no existe.", status_code=400)
 
 
 def label(session, actor_id, codigo):

@@ -391,6 +391,19 @@ def test_http_union_and_receive_state_use_distinct_operation_keys_and_receipt_ti
         assert received["receipt_id"] == state_receipt["receipt_id"]
         assert receipt.created_at != union.created_at
 
+        history_response = client.get(
+            "/api/integration/v1/mesa/state?vista=historial&page=1&per_page=1",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert history_response.status_code == 200
+        history = history_response.get_json()
+        assert history["page"] == 1 and history["per_page"] == 1
+        assert history["has_more"] is False
+        assert history["receipts"][0]["can_reprint"] is True
+        assert history["receipts"][0]["origins"]
+        assert history["receipts"][0]["origenes"]
+        assert "contexto" in history["receipts"][0]
+
 
 def test_union_return_uses_one_shared_100g_margin_over_all_origins(app):
     """A union gets 0.100 kg once over the sum of its Armado deliveries."""
@@ -593,6 +606,114 @@ def test_vista_state_empty_is_a_safe_station_contract(app):
         db.session.commit()
         state = vista_state(db.session, actor.id)
         assert state == {"units": [], "receipts": [], "pending_unions": []}
+
+
+def test_vista_state_pending_view_is_an_envelope_without_history_or_catalog(app):
+    """The pending-union view must not hydrate the legacy return catalogue."""
+    from uuid import uuid4
+
+    from app import db
+    from app.models.scm_articulos import ScmArticulo
+    from app.models.scm_auditoria import ScmOperacion
+    from app.models.scm_inventory_kg import ScmUnidadFisicaKg
+    from app.models.scm_mesa_returns import ScmMesaRetornoUnion
+    from app.services.scm_mesa_returns import vista_state
+
+    with app.app_context():
+        actor = _state_actor(db, uuid4)
+        article = ScmArticulo(
+            codigo=f"PC-{uuid4().hex[:8]}".upper(), nombre="Pieza pendiente",
+            clase="PIEZA_COLOR", unidad_inventario="KG",
+        )
+        db.session.add(article)
+        db.session.flush()
+        unit = ScmUnidadFisicaKg(
+            public_id=uuid4(), codigo="RET-VIEW-PENDING", articulo_scm_id=article.id,
+            estado="ACTIVA", estado_logistico="PENDIENTE_VERIFICACION", estado_calidad="SIN_CONTROL",
+        )
+        db.session.add(unit)
+        db.session.flush()
+        unit.unidad_raiz_id = unit.id
+        operation = ScmOperacion(
+            operation_id=uuid4(), endpoint="state-pending-view", actor_id=actor.id,
+            request_sha256="p" * 64, response_json=None,
+        )
+        db.session.add(operation)
+        db.session.flush()
+        db.session.add(ScmMesaRetornoUnion(
+            codigo=unit.codigo, ciclo=1, articulo_scm_id=article.id,
+            pieza_color_sku="SKU-PENDING", color="ROJO", unidad_fisica_id=unit.id,
+            station_id="station-2", actor_id=actor.id, operation_id=operation.operation_id,
+        ))
+        db.session.commit()
+
+        state = vista_state(db.session, actor.id, vista="uniones-pendientes")
+
+        assert set(state) >= {"units", "receipts", "pending_unions"}
+        assert state["units"] == []
+        assert state["receipts"] == []
+        assert state["pending_unions"][0]["code"] == unit.codigo
+        assert state["pending_unions"][0]["origenes"] == []
+        assert state["pending_unions"][0]["origins"] == []
+        assert "contexto" in state["pending_unions"][0]
+
+
+def test_vista_state_history_is_paginated_and_exposes_reprint_flag(app):
+    from uuid import uuid4
+
+    from app import db
+    from app.services.scm_mesa_returns import vista_state
+
+    with app.app_context():
+        actor = _state_actor(db, uuid4)
+        db.session.commit()
+
+        state = vista_state(db.session, actor.id, vista="historial", page=1, per_page=20)
+
+        assert state["units"] == []
+        assert state["pending_unions"] == []
+        assert state["receipts"] == []
+        assert state["page"] == 1
+        assert state["per_page"] == 20
+        assert state["has_more"] is False
+
+
+def test_state_rejects_invalid_view_pagination_and_duplicates(app, client, monkeypatch):
+    import hashlib
+    import uuid
+
+    from app import db
+    from app.models.estacion_pesaje import EstacionPesaje
+    from app.models.scm_catalogos import ScmCapacidad
+    from app.models.trabajador import RolOperativo, Trabajador
+    token = "state-query-token-" + "z" * 32
+    with app.app_context():
+        capability = ScmCapacidad(codigo="RETORNO_RECIBIR", nombre="Retorno Mesa")
+        role = RolOperativo(codigo=f"STATE-QUERY-{uuid.uuid4().hex[:8]}", nombre="Mesa")
+        role.capacidades.append(capability)
+        actor = Trabajador(codigo="ESTACION-2", nombres="Mesa", apellidos="Dos", activo=True)
+        actor.roles.append(role)
+        db.session.add_all([capability, role, actor, EstacionPesaje(
+            station_id=str(uuid.uuid4()), codigo="MESA-ESTACION-2", nombre="Mesa",
+            ubicacion="Mesa", estado_admin="ACTIVA",
+            token_hash=hashlib.sha256(token.encode()).hexdigest(),
+        )])
+        db.session.commit()
+    monkeypatch.setenv("SCM_MESA_RETORNOS_HABILITADOS", "1")
+    headers = {"Authorization": f"Bearer {token}"}
+
+    for query in (
+        "vista=otra",
+        "vista=historial&page=0",
+        "vista=historial&page=2147483648",
+        "vista=historial&page=1_0",
+        "vista=historial&page=-1",
+        "vista=historial&per_page=51",
+        "vista=historial&page=1&page=2",
+        "vista=uniones-pendientes&codigo=X",
+    ):
+        response = client.get(f"/api/integration/v1/mesa/state?{query}", headers=headers)
+        assert response.status_code == 400, (query, response.get_json())
 
 
 def test_vista_state_lists_two_pending_unions_with_aliases(app):
@@ -863,7 +984,7 @@ def test_simple_return_can_complete_a_second_cycle(app):
         ScmUnidadFisicaKg,
     )
     from app.models.scm_inventory_operations import ScmAlmacen, ScmAlmacenTrabajador
-    from app.models.scm_mesa_returns import ScmMesaRetornoRecibo
+    from app.models.scm_mesa_returns import ScmMesaRetornoRecibo, ScmMesaRetornoUnion
     from app.models.trabajador import RolOperativo, Trabajador
     from app.services.scm_mesa_returns import dispatch, label, vista_state
 
@@ -962,3 +1083,25 @@ def test_simple_return_can_complete_a_second_cycle(app):
         }
         latest_label = label(db.session, actor.id, unit.codigo)
         assert latest_label["receipt_operation_id"] == second[0]["operation_id"]
+        history = vista_state(db.session, actor.id, vista="historial", page=1, per_page=1)
+        assert history["has_more"] is True
+        assert history["receipts"][0]["can_reprint"] is True
+        older = vista_state(db.session, actor.id, vista="historial", page=2, per_page=1)
+        assert older["receipts"][0]["can_reprint"] is False
+
+        # A newer pending cycle supersedes the received identity for QR-based
+        # printing; history must not point the station at the wrong operation.
+        pending_op = ScmOperacion(
+            operation_id=uuid4(), endpoint="pending-cycle-3", actor_id=actor.id,
+            request_sha256="c" * 64, response_json={}, estado_http=201,
+        )
+        db.session.add(pending_op)
+        db.session.flush()
+        db.session.add(ScmMesaRetornoUnion(
+            codigo=unit.codigo, ciclo=3, articulo_scm_id=article.id,
+            pieza_color_sku=article.codigo, color=None, unidad_fisica_id=unit.id,
+            station_id=station_id, actor_id=actor.id, operation_id=pending_op.operation_id,
+        ))
+        db.session.commit()
+        newest_received = vista_state(db.session, actor.id, vista="historial", page=1, per_page=1)
+        assert newest_received["receipts"][0]["can_reprint"] is False
