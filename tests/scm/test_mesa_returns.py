@@ -382,7 +382,7 @@ def test_http_union_and_receive_state_use_distinct_operation_keys_and_receipt_ti
     assert foreign_label.status_code == 409
     foreign_capture = {
         "token": "other-reading", "codigo": pending["codigo"], "kg": "3.000", "base": "NT",
-        "captured_at": "2026-11-28T22:00:00Z", "source": "PESAJE-PLANTA-01/shared-read-only", "reading_id": "frame-for-test",
+        "captured_at": "2026-11-28T22:00:00Z", "source": "PESAJE-PLANTA-01/shared-read-only", "reading_id": "frame-for-test", "purpose": "RETORNO",
     }
     foreign_receive = client.post("/api/integration/v1/mesa/receive",
         headers={**foreign_headers, "Idempotency-Key": str(uuid4())},
@@ -392,12 +392,12 @@ def test_http_union_and_receive_state_use_distinct_operation_keys_and_receipt_ti
 
     receive_key = uuid4()
     headers["Idempotency-Key"] = str(receive_key)
-    proof = {"reading_id": "frame-e1-104", "source": "PESAJE-PLANTA-01/shared-read-only"} if actor_code == "ESTACION-1-INV" else {}
+    proof = {"reading_id": "frame-e1-104", "source": "PESAJE-PLANTA-01/shared-read-only", "purpose": "RETORNO"} if actor_code == "ESTACION-1-INV" else {}
     if proof:
         unverified = client.post("/api/integration/v1/mesa/receive", headers=headers, json={
             "codigo": pending["codigo"], "captura": {
                 "token": "captura-incompleta", "codigo": pending["codigo"], "kg": "3.000", "base": "NT",
-                "captured_at": "2026-11-28T22:00:00Z",
+                "captured_at": "2026-11-28T22:00:00Z", **proof, "purpose": "INVENTARIO",
             },
         })
         assert unverified.status_code == 422

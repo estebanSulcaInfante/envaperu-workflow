@@ -956,7 +956,7 @@ def _receive(session, actor_id, station_id, data, operation_id):
     capture = data["captura"]
     reading_id = capture.get("reading_id")
     if actor.codigo == "ESTACION-1-INV" and (
-        base != "NT" or capture.get("source") != "PESAJE-PLANTA-01/shared-read-only"
+        base != "NT" or capture.get("source") != "PESAJE-PLANTA-01/shared-read-only" or capture.get("purpose") != "RETORNO"
         or not isinstance(reading_id, str) or not reading_id.strip() or len(reading_id) > 160
     ):
         raise ScmServiceError("CAPTURE_INVALID", "Retornos de Estación 1 requiere un neto identificado por la balanza de Producción.", status_code=422)
