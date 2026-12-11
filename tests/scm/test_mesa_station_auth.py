@@ -97,6 +97,17 @@ def test_e1_is_limited_to_inventory_and_cannot_use_generic_station_api(app, clie
     assert generic.status_code == 403
 
 
+def test_both_stations_use_demand_loaded_inventory_views_and_fail_closed_queries(app, client, mesa_tokens, monkeypatch):
+    monkeypatch.delenv("SCM_MESA_INVENTARIO_HABILITADO", raising=False)
+    for token in (mesa_tokens["e1"], mesa_tokens["e2"]):
+        headers = _headers(token, key=False)
+        assert client.get("/api/integration/v1/mesa/inventario/estado?vista=resumen", headers=headers).get_json() == {"por_pesar": 0}
+        assert set(client.get("/api/integration/v1/mesa/inventario/estado?vista=articulos", headers=headers).get_json()) == {"articulos", "zonas"}
+        assert client.get("/api/integration/v1/mesa/inventario/estado?codigo=NO-EXISTE", headers=headers).status_code == 404
+        assert client.get("/api/integration/v1/mesa/inventario/estado?codigo=X&zona=Z", headers=headers).status_code == 400
+        assert client.get("/api/integration/v1/mesa/inventario/estado?codigo=X&codigo=Y", headers=headers).status_code == 400
+
+
 def test_e2_gates_remain_separate_from_inventory_flag(app, client, mesa_tokens, monkeypatch):
     monkeypatch.setenv("SCM_MESA_INVENTARIO_HABILITADO", "1")
     monkeypatch.delenv("SCM_MESA_MOVIMIENTOS_HABILITADOS", raising=False)

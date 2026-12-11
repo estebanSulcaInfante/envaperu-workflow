@@ -22,7 +22,7 @@ from app.models.scm_mesa_inventory import (
     ScmMesaInventarioRevision, ScmMesaInventarioSesion,
 )
 from app.models.trabajador import RolOperativo, Trabajador
-from app.services.scm_mesa_inventory import dispatch, label, vista_state, vista_state_conteo, vista_state_revision
+from app.services.scm_mesa_inventory import dispatch, label, vista_state, vista_state_conteo, vista_state_revision, vista_state_identidad, vista_state_resumen
 from app.services.scm_kg_custody_service import resolve_kg_outgoing, validate_kg_outgoing_batch
 from app.services.scm_service_support import ScmServiceError
 from sqlalchemy import select
@@ -126,6 +126,80 @@ def test_state_requires_view_capability(app):
         with pytest.raises(ScmServiceError) as error:
             vista_state(db.session, actor.id)
         assert error.value.code == "CAPABILITY_REQUIRED"
+
+
+def test_identity_state_rejects_unknown_code_without_global_projection(app, mesa_actor):
+    actor_id, _article_id = mesa_actor
+    with app.app_context():
+        with pytest.raises(ScmServiceError) as error:
+            vista_state_identidad(db.session, actor_id, "NO-EXISTE")
+        assert error.value.status_code == 404
+
+
+def test_identity_state_keeps_pending_qr_bounded_before_and_after_weight(app, mesa_actor):
+    actor_id, article_id = mesa_actor
+    with app.app_context():
+        created, status = _call(actor_id, "POST", "/antiguas", {
+            "articulo": article_id, "zona": "Z-ALMACEN-PIEZAS", "clave": "bounded-pending",
+        })
+        assert status == 201
+        code = created["codigo"]
+        before = vista_state_identidad(db.session, actor_id, code)
+        qr = before["mangas"][0]["qr_value"]
+        assert before["codigo_resuelto"] == code
+        assert before["preetiquetas"] == []
+        assert len(before["pendientes"]) == 1
+        assert vista_state_identidad(db.session, actor_id, qr) == before
+        assert vista_state_identidad(db.session, actor_id, code.lower()) == before
+        assert vista_state_resumen(db.session, actor_id) == {"por_pesar": 1}
+
+        _call(actor_id, "POST", "/pesajes", {
+            "codigo": code, "bruto": "2.000", "tara": "0.500",
+            "captura": _capture(code, 2), "clave": "bounded-pending-weight",
+        })
+        weighted = vista_state_identidad(db.session, actor_id, qr)
+        assert weighted["pendientes"][0]["estado"] == "PESADA_PENDIENTE_CONFIRMACION"
+        assert vista_state_resumen(db.session, actor_id) == {"por_pesar": 0}
+
+        _call(actor_id, "POST", "/confirmaciones", {
+            "codigo": code, "motivo": "Confirmación bounded", "clave": "bounded-pending-confirm",
+        })
+        confirmed = vista_state_identidad(db.session, actor_id, qr)
+        assert confirmed["pendientes"] == []
+        assert [item["tipo"] for item in confirmed["movimientos"]] == ["ALTA_INVENTARIO"]
+        assert confirmed["preetiquetas"] == []
+
+
+def test_identity_state_does_not_treat_armado_output_label_as_orphan(app, mesa_actor):
+    actor_id, article_id = mesa_actor
+    with app.app_context():
+        code = "INV-SALIDA-ARMADO-001"
+        unit = ScmUnidadFisicaKg(
+            public_id=uuid.uuid4(), codigo=code, articulo_scm_id=article_id,
+            estado="ACTIVA", estado_logistico="RETIRADA_ARMADO",
+            estado_calidad="SIN_CONTROL",
+        )
+        db.session.add(unit)
+        db.session.flush()
+        label_id = uuid.uuid4()
+        db.session.add(ScmEtiquetaUnidadKg(
+            public_id=label_id, unidad_id=unit.id, version=1, estado="IMPRESA",
+            payload_json={"v": 1, "label_id": str(label_id)}, payload_hash="a" * 64,
+        ))
+        db.session.commit()
+        result = vista_state_identidad(db.session, actor_id, code)
+        assert result["preetiquetas"] == []
+        opened, _ = _call(actor_id, "POST", "/sesiones", {
+            "nombre": "Salida en contexto", "piezas": ["Pieza Mesa de prueba"],
+            "zona": "Z-ALMACEN-PIEZAS", "clave": "salida-contexto",
+        })
+        with pytest.raises(ScmServiceError) as error:
+            vista_state_identidad(
+                db.session, actor_id, code,
+                sesion_id=opened["id"], zona="Z-ALMACEN-PIEZAS", station_id="ESTACION-2",
+            )
+        assert error.value.status_code == 409
+        assert error.value.code in {"IDENTITY_NOT_ELIGIBLE", "PIECE_OUT_OF_SCOPE"}
 
 
 def test_revision_index_keeps_history_but_allows_only_one_active_token(app, mesa_actor):
@@ -377,6 +451,8 @@ def test_faltante_and_reappearance_project_one_negative_and_one_new_positive(app
         reappeared = next(item for item in vista_state(db.session, actor_id)["mangas"] if item["codigo"] == code)
         assert reappeared["estado"] == "PENDIENTE_PESAJE"
         assert reappeared["reaparecida"] is True
+        individual = vista_state_identidad(db.session, actor_id, code)
+        assert individual["pendientes"][0]["reaparecida"] is True
         with pytest.raises(ScmServiceError) as error:
             _call(actor_id, "POST", "/confirmaciones", {"codigo": code, "motivo": "Sin pesaje", "clave": "confirm-unweighed"})
         assert error.value.code == "WEIGHT_REQUIRED"
