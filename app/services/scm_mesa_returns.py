@@ -1,7 +1,7 @@
 """Real Mesa return and many-to-many union commands.
 
 This adapter deliberately has a small contract for the station edge.  The
-server resolves the Estación 2 account, validates the edge-attested capture,
+server resolves the authenticated station account, validates the edge-attested capture,
 and performs the union, stock movement and canonical identity update in one
 transaction.  No kg is assigned to an origin during a union.
 """
@@ -1028,8 +1028,9 @@ def _receive(session, actor_id, station_id, data, operation_id):
         session.flush()
     balance.cantidad_fisica_kg = Decimal(balance.cantidad_fisica_kg or 0) + net
     balance.version += 1
+    station_number = RETURN_ACCOUNTS[actor.codigo].removeprefix("ESTACION-")
     movement = ScmMovimientoInventarioKg(saldo_id=balance.id, tipo="RETORNO_ENTRADA", cantidad_delta_kg=net,
-        saldo_fisico_resultante_kg=balance.cantidad_fisica_kg, motivo="Retorno Mesa Estación 2 medido",
+        saldo_fisico_resultante_kg=balance.cantidad_fisica_kg, motivo=f"Retorno Mesa Estación {station_number} medido",
         referencia_tipo="MESA_RETORNO", referencia_id=str(union.id), actor_id=actor.id, operation_id=op_id,
         projection_sha256=_hash({"union": str(union.id), "token": token}), peso_neto_snapshot_kg=net,
         pesada_at_snapshot=captured_at, fuente_tipo="RETORNO_MESA", atributo_proceso="PROCESO")

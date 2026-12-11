@@ -380,6 +380,15 @@ def test_http_union_and_receive_state_use_distinct_operation_keys_and_receipt_ti
     assert foreign_scan.status_code == 409
     foreign_label = client.get(f"/api/integration/v1/mesa/retornos/etiqueta/{pending['codigo']}", headers=foreign_headers)
     assert foreign_label.status_code == 409
+    foreign_capture = {
+        "token": "other-reading", "codigo": pending["codigo"], "kg": "3.000", "base": "NT",
+        "captured_at": "2026-11-28T22:00:00Z", "source": "PESAJE-PLANTA-01/shared-read-only", "reading_id": "frame-for-test",
+    }
+    foreign_receive = client.post("/api/integration/v1/mesa/receive",
+        headers={**foreign_headers, "Idempotency-Key": str(uuid4())},
+        json={"codigo": pending["codigo"], "captura": foreign_capture},
+    )
+    assert foreign_receive.status_code == 404
 
     receive_key = uuid4()
     headers["Idempotency-Key"] = str(receive_key)
@@ -410,6 +419,9 @@ def test_http_union_and_receive_state_use_distinct_operation_keys_and_receipt_ti
     with app.app_context():
         receipt = db.session.query(ScmMesaRetornoRecibo).one()
         union = db.session.get(ScmMesaRetornoUnion, receipt.union_id)
+        from app.models.scm_inventory_kg import ScmMovimientoInventarioKg
+        movement = db.session.get(ScmMovimientoInventarioKg, receipt.movimiento_id)
+        assert movement.motivo == f"Retorno Mesa Estación {station_code[-1]} medido"
         if proof:
             assert union.captura_reading_id == proof["reading_id"]
         state_response = client.get("/api/integration/v1/mesa/state", headers={"Authorization": f"Bearer {token}"})
