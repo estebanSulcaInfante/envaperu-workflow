@@ -255,3 +255,14 @@ def test_e1_provision_accepts_digest_and_is_idempotent_without_storing_secret(ap
         assert station.token_hash == digest
         assert {cap.codigo for cap in role.capacidades} == {"INVENTARIO_VER", "INVENTARIO_AJUSTAR"}
         assert actor.codigo not in station.token_hash
+        db.session.add(ScmCapacidad(codigo="RETORNO_RECIBIR", nombre="Recibir retorno"))
+        db.session.commit()
+        provision(db.session, digest, is_sha256=True, habilitar_retornos=True)
+        provision(db.session, digest, is_sha256=True)
+        assert {cap.codigo for cap in role.capacidades} == {"RETORNO_RECIBIR", "INVENTARIO_VER", "INVENTARIO_AJUSTAR"}
+        assert station.token_hash == digest
+        other = Trabajador(codigo="OTRO", nombres="Otro", apellidos="Operario", roles=[role])
+        db.session.add(other)
+        db.session.commit()
+        with pytest.raises(RuntimeError, match="otro trabajador"):
+            provision(db.session, digest, is_sha256=True, habilitar_retornos=True)

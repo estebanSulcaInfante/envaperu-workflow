@@ -1,8 +1,8 @@
 """Aprovisiona la cuenta central de Inventario para Mesa Estación 1.
 
 Lee la credencial una sola vez desde stdin y conserva exclusivamente su hash
-SHA-256 en ``estacion_pesaje``. La cuenta queda limitada al flujo de Inventario
-de Mesa; no se conceden capacidades de C66, retornos ni revisión.
+SHA-256 en ``estacion_pesaje``. El perfil base cubre Inventario. La opción
+``--habilitar-retornos`` añade la capacidad de Retornos al mismo puesto.
 """
 import hashlib
 import secrets
@@ -26,6 +26,7 @@ STATION_CODE = "MESA-ESTACION-1"
 ACTOR_CODE = "ESTACION-1-INV"
 ROLE_CODE = "MESA_INVENTARIO_E1"
 CAPABILITY_CODES = {"INVENTARIO_VER", "INVENTARIO_AJUSTAR"}
+RETURN_CAPABILITY = "RETORNO_RECIBIR"
 
 
 def _location(session):
@@ -49,17 +50,18 @@ def _credential_digest(value, *, is_sha256):
     return hashlib.sha256(value.encode()).hexdigest()
 
 
-def provision(session, credential, *, is_sha256=False):
+def provision(session, credential, *, is_sha256=False, habilitar_retornos=False):
     digest = _credential_digest(credential, is_sha256=is_sha256)
     actor = session.scalar(select(Trabajador).where(Trabajador.codigo == ACTOR_CODE))
     station = session.scalar(select(EstacionPesaje).where(EstacionPesaje.codigo == STATION_CODE))
     role = session.scalar(select(RolOperativo).where(RolOperativo.codigo == ROLE_CODE))
     location = _location(session)
+    requested = CAPABILITY_CODES | ({RETURN_CAPABILITY} if habilitar_retornos else set())
     caps = session.scalars(select(ScmCapacidad).where(
-        ScmCapacidad.activo.is_(True), ScmCapacidad.codigo.in_(CAPABILITY_CODES),
+        ScmCapacidad.activo.is_(True), ScmCapacidad.codigo.in_(requested),
     )).all()
-    if {item.codigo for item in caps} != CAPABILITY_CODES:
-        raise RuntimeError("Faltan permisos de inventario para Estación 1.")
+    if {item.codigo for item in caps} != requested:
+        raise RuntimeError("Faltan capacidades del perfil solicitado para Estación 1.")
 
     if any((actor, station, role)):
         if not (actor and station and role and actor.activo and role.activo
@@ -68,12 +70,15 @@ def provision(session, credential, *, is_sha256=False):
                 and role in actor.roles):
             raise RuntimeError("Hay una asignación anterior. Revísela antes de cambiar la cuenta.")
         assigned = {item.codigo for item in role.capacidades}
-        forbidden = assigned - CAPABILITY_CODES
+        forbidden = assigned - (CAPABILITY_CODES | {RETURN_CAPABILITY})
         if forbidden:
-            raise RuntimeError("La cuenta de Estación 1 tiene permisos fuera de Inventario.")
-        missing = [item for item in caps if item not in role.capacidades]
-        if missing:
-            role.capacidades.extend(missing)
+            raise RuntimeError("El rol de Estación 1 tiene capacidades fuera de su perfil.")
+        shared = session.scalar(select(Trabajador.id).where(
+            Trabajador.id != actor.id, Trabajador.roles.any(RolOperativo.id == role.id),
+        ).limit(1))
+        if shared is not None:
+            raise RuntimeError("El rol de la estación también está asignado a otro trabajador.")
+        role.capacidades.extend(item for item in caps if item not in role.capacidades)
         membership = session.scalar(select(ScmAlmacenTrabajador).where(
             ScmAlmacenTrabajador.almacen_id == location.almacen_id,
             ScmAlmacenTrabajador.trabajador_id == actor.id,
@@ -119,6 +124,8 @@ def provision(session, credential, *, is_sha256=False):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--habilitar-retornos", action="store_true",
+                        help="Añadir RETORNO_RECIBIR al perfil de esta estación.")
     parser.add_argument(
         "--sha256", action="store_true",
         help="leer desde stdin únicamente el digest SHA-256; nunca recibe el secreto del equipo",
@@ -127,4 +134,5 @@ if __name__ == "__main__":
     if not args.sha256:
         parser.error("use --sha256 para aprovisionar sin transportar el secreto de Estación 1")
     with create_app().app_context():
-        provision(db.session, sys.stdin.readline().strip(), is_sha256=True)
+        provision(db.session, sys.stdin.readline().strip(), is_sha256=True,
+                  habilitar_retornos=args.habilitar_retornos)

@@ -268,7 +268,11 @@ def test_pending_union_revalidates_label_id_before_receiving(app):
         assert invalidated.value.code == "KG_LABEL_NOT_PRINTABLE"
 
 
-def test_http_union_and_receive_state_use_distinct_operation_keys_and_receipt_time(app, client, monkeypatch):
+@pytest.mark.parametrize("station_code,actor_code", [
+    ("MESA-ESTACION-1", "ESTACION-1-INV"),
+    ("MESA-ESTACION-2", "ESTACION-2"),
+])
+def test_http_union_and_receive_state_use_distinct_operation_keys_and_receipt_time(app, client, monkeypatch, station_code, actor_code):
     import hashlib
     from uuid import uuid4
 
@@ -291,7 +295,7 @@ def test_http_union_and_receive_state_use_distinct_operation_keys_and_receipt_ti
         capability = ScmCapacidad(codigo="RETORNO_RECIBIR", nombre="Retorno Mesa")
         role = RolOperativo(codigo=f"MESA-{uuid4().hex[:8]}", nombre="Mesa")
         role.capacidades.append(capability)
-        actor = Trabajador(codigo="ESTACION-2", nombres="Mesa", apellidos="Dos", activo=True)
+        actor = Trabajador(codigo=actor_code, nombres="Mesa", apellidos="Prueba", activo=True)
         actor.roles.append(role)
         article = ScmArticulo(
             codigo=f"PC-HTTP-{uuid4().hex[:8]}".upper(), nombre="Pieza HTTP",
@@ -302,9 +306,19 @@ def test_http_union_and_receive_state_use_distinct_operation_keys_and_receipt_ti
             codigo="PRODUCCION_KG", nombre="Produccion KG", almacen=warehouse, tipo="POSICION",
         )
         station = EstacionPesaje(
-            station_id=str(uuid4()), codigo="MESA-ESTACION-2", nombre="Mesa", ubicacion="Mesa",
+            station_id=str(uuid4()), codigo=station_code, nombre="Mesa", ubicacion="Mesa",
             token_hash=hashlib.sha256(token.encode()).hexdigest(),
         )
+        other_code = "MESA-ESTACION-2" if station_code == "MESA-ESTACION-1" else "MESA-ESTACION-1"
+        other_actor = Trabajador(
+            codigo="ESTACION-2" if other_code == "MESA-ESTACION-2" else "ESTACION-1-INV",
+            nombres="Otra", apellidos="Mesa", activo=True, roles=[role],
+        )
+        other_station = EstacionPesaje(
+            station_id=str(uuid4()), codigo=other_code, nombre="Otra mesa", ubicacion="Otra mesa",
+            token_hash=hashlib.sha256(b"other-station").hexdigest(),
+        )
+        db.session.add_all([other_actor, other_station])
         db.session.add_all([capability, role, actor, article, warehouse, location, station])
         db.session.flush()
         db.session.add(ScmAlmacenTrabajador(
@@ -357,16 +371,34 @@ def test_http_union_and_receive_state_use_distinct_operation_keys_and_receipt_ti
     assert union_response.status_code == 201
     pending = union_response.get_json()
     assert pending["union_operation_id"] == str(union_key)
+    state_url = "/api/integration/v1/mesa/state"
+    foreign_headers = {"Authorization": "Bearer other-station"}
+    pending_list = client.get(state_url, headers=foreign_headers, query_string={"vista": "uniones-pendientes"})
+    assert pending_list.status_code == 200
+    assert pending_list.get_json()["pending_unions"] == []
+    foreign_scan = client.get(state_url, headers=foreign_headers, query_string={"codigo": pending["codigo"]})
+    assert foreign_scan.status_code == 409
+    foreign_label = client.get(f"/api/integration/v1/mesa/retornos/etiqueta/{pending['codigo']}", headers=foreign_headers)
+    assert foreign_label.status_code == 409
 
     receive_key = uuid4()
     headers["Idempotency-Key"] = str(receive_key)
+    proof = {"reading_id": "frame-e1-104", "source": "PESAJE-PLANTA-01/shared-read-only"} if actor_code == "ESTACION-1-INV" else {}
+    if proof:
+        unverified = client.post("/api/integration/v1/mesa/receive", headers=headers, json={
+            "codigo": pending["codigo"], "captura": {
+                "token": "captura-incompleta", "codigo": pending["codigo"], "kg": "3.000", "base": "NT",
+                "captured_at": "2026-11-28T22:00:00Z",
+            },
+        })
+        assert unverified.status_code == 422
     receive_response = client.post(
         "/api/integration/v1/mesa/receive", headers=headers,
         json={
             "codigo": pending["codigo"],
             "captura": {
                 "token": "http-receive-capture", "codigo": pending["codigo"],
-                "kg": "3.000", "base": "NT", "captured_at": "2026-11-28T22:00:00Z",
+                "kg": "3.000", "base": "NT", "captured_at": "2026-11-28T22:00:00Z", **proof,
             },
         },
     )
@@ -378,6 +410,8 @@ def test_http_union_and_receive_state_use_distinct_operation_keys_and_receipt_ti
     with app.app_context():
         receipt = db.session.query(ScmMesaRetornoRecibo).one()
         union = db.session.get(ScmMesaRetornoUnion, receipt.union_id)
+        if proof:
+            assert union.captura_reading_id == proof["reading_id"]
         state_response = client.get("/api/integration/v1/mesa/state", headers={"Authorization": f"Bearer {token}"})
         assert state_response.status_code == 200
         state_receipt = state_response.get_json()["receipts"][0]
@@ -432,7 +466,7 @@ def test_union_return_uses_one_shared_100g_margin_over_all_origins(app):
         article = ScmArticulo(codigo=f"PC-MARGIN-{uuid4().hex[:8]}".upper(), nombre="Pieza unión margen", clase="PIEZA_COLOR", unidad_inventario="KG")
         warehouse = ScmAlmacen(codigo=f"WH-MARGIN-{uuid4().hex[:8]}".upper(), nombre="Produccion margen", tipo="PIEZAS_WIP")
         location = ScmUbicacionInventario(codigo="PRODUCCION_KG", nombre="Produccion KG", almacen=warehouse, tipo="POSICION")
-        station = EstacionPesaje(station_id="ESTACION-2", codigo="MESA-MARGIN", nombre="Mesa margen", ubicacion="Mesa", token_hash="margin")
+        station = EstacionPesaje(station_id="ESTACION-2", codigo="MESA-ESTACION-2", nombre="Mesa margen", ubicacion="Mesa", token_hash="margin")
         db.session.add_all([capability, role, actor, article, warehouse, location, station])
         db.session.flush()
         db.session.add(ScmAlmacenTrabajador(almacen_id=warehouse.id, trabajador_id=actor.id, clases_articulo_json=["PIEZA_COLOR"], asignado_por_id=actor.id))
@@ -515,7 +549,7 @@ def test_simple_mesa_return_uses_margin_and_replays_without_duplicate_entry(app)
         article = ScmArticulo(codigo=f"PC-SIMPLE-{uuid4().hex[:8]}".upper(), nombre="Pieza simple margen", clase="PIEZA_COLOR", unidad_inventario="KG")
         warehouse = ScmAlmacen(codigo=f"WH-SIMPLE-{uuid4().hex[:8]}".upper(), nombre="Produccion simple", tipo="PIEZAS_WIP")
         location = ScmUbicacionInventario(codigo="PRODUCCION_KG", nombre="Produccion KG", almacen=warehouse, tipo="POSICION")
-        station = EstacionPesaje(station_id="ESTACION-2", codigo="MESA-SIMPLE", nombre="Mesa simple", ubicacion="Mesa", token_hash="simple")
+        station = EstacionPesaje(station_id="ESTACION-2", codigo="MESA-ESTACION-2", nombre="Mesa simple", ubicacion="Mesa", token_hash="simple")
         db.session.add_all([capability, role, actor, article, warehouse, location, station])
         db.session.flush()
         db.session.add(ScmAlmacenTrabajador(almacen_id=warehouse.id, trabajador_id=actor.id, clases_articulo_json=["PIEZA_COLOR"], asignado_por_id=actor.id))

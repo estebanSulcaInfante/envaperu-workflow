@@ -21,12 +21,10 @@ _STATION_PROFILES = {
     "MESA-ESTACION-1": {
         "actor_code": "ESTACION-1-INV",
         "station_identity": "ESTACION-1",
-        "inventory_only": True,
     },
     "MESA-ESTACION-2": {
         "actor_code": "ESTACION-2",
         "station_identity": "ESTACION-2",
-        "inventory_only": False,
     },
 }
 _INVENTORY_FLAG = "SCM_MESA_INVENTARIO_HABILITADO"
@@ -175,7 +173,6 @@ def authenticate_device():
     g.mesa_station_id = station.station_id
     g.mesa_station_code = station.codigo
     g.mesa_station_identity = profile["station_identity"]
-    g.mesa_inventory_only = profile["inventory_only"]
 
 
 @mesa_bp.errorhandler(ScmServiceError)
@@ -190,8 +187,14 @@ def mesa_operation(operation):
     from app.services import scm_mesa_returns as returns
 
     path = "/" + operation
-    if getattr(g, "mesa_inventory_only", False) and not _e1_inventory_route_allowed(path, request.method):
-        return jsonify(error="La cuenta de esta estación solo puede operar Inventario de Mesa."), 403
+    if g.mesa_station_identity == "ESTACION-1" and not _e1_inventory_route_allowed(path, request.method):
+        return_read = request.method == "GET" and (
+            path == "/state" or re.fullmatch(r"/retornos/etiqueta/[^/]+", path)
+        )
+        return_write = request.method == "POST" and path in ("/receive", "/unions")
+        if not (return_read or return_write):
+            return jsonify(error="Operación fuera del perfil de Estación 1."), 403
+        returns.require_return_actor(db.session, g.mesa_actor_id)
     if request.method == "GET":
         if path == "/state":
             vista, codigo, page, per_page = _state_query()

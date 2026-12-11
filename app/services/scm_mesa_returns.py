@@ -113,21 +113,29 @@ def _iso(value):
     return value.astimezone(timezone.utc).isoformat()
 
 
-def _mesa_actor(session, actor_id):
+RETURN_ACCOUNTS = {"ESTACION-2": "ESTACION-2", "ESTACION-1-INV": "ESTACION-1"}
+
+
+def require_return_actor(session, actor_id):
     actor = load_actor(session, actor_id, capability="RETORNO_RECIBIR")
-    if actor.codigo != STATION_ID:
-        raise ScmServiceError("MESA_ACTOR_REQUIRED", "La operación requiere la cuenta propia de Estación 2.", status_code=403)
+    if actor.codigo not in RETURN_ACCOUNTS:
+        raise ScmServiceError("MESA_ACTOR_REQUIRED", "Se requiere una cuenta de estación de Retornos.", status_code=403)
     return actor
 
 
-def _assert_station(session, station_id):
+def _assert_station(session, station_id, actor):
     """Accept the authenticated station UUID (or the legacy symbolic test id)."""
     value = str(station_id or "").strip()
     station = session.get(EstacionPesaje, value) if value else None
-    if station is None and value.upper() != STATION_ID:
-        raise ScmServiceError("STATION_MISMATCH", "La operación no pertenece a Estación 2.", status_code=403)
+    identity = RETURN_ACCOUNTS[actor.codigo]
+    if station is None:
+        matches = value.upper() == identity
+    else:
+        matches = station.codigo == f"MESA-{identity}"
+    if not matches:
+        raise ScmServiceError("STATION_MISMATCH", "La cuenta no corresponde a la estación del retorno.", status_code=403)
     if station is not None and station.estado_admin != "ACTIVA":
-        raise ScmServiceError("STATION_DISABLED", "La Estación 2 está deshabilitada.", status_code=403)
+        raise ScmServiceError("STATION_DISABLED", "La estación está deshabilitada.", status_code=403)
     return value
 
 
@@ -474,7 +482,7 @@ def _unit_label_payload(value, article=None):
 
 def _vista_state_legacy(session, actor_id, consultado=None):
     """Read-only station state: returnable units and received receipts."""
-    _mesa_actor(session, actor_id)
+    require_return_actor(session, actor_id)
     consulted_code = _text(consultado, "codigo") if consultado is not None else None
     consulted_unit_id = None
     resolved_code = None
@@ -541,6 +549,13 @@ def _vista_state_legacy(session, actor_id, consultado=None):
             ScmMesaRetornoUnion.id.in_(related_origin_ids),
         ))
     all_unions = session.scalars(union_query).all()
+    if consulted_unit_id is not None and any(
+        item.actor_id != actor_id and item.estado != "RECIBIDA" for item in all_unions
+    ):
+        raise ScmServiceError(
+            "RETURN_OTHER_STATION", "Esta manga pertenece a una unión pendiente. Pésala en la estación que creó la unión.",
+            status_code=409,
+        )
     label_unit_ids = set(unit_ids).union(item.unidad_fisica_id for item in all_unions)
     original_existence = {}
     if label_unit_ids:
@@ -612,7 +627,7 @@ def _vista_state_legacy(session, actor_id, consultado=None):
         for receipt, item in zip(receipts, [item for item in received_unions if item.id in receipt_by_union_id]):
             receipt["ciclo"] = item.ciclo
             receipt["label_id"] = label_ids.get(item.unidad_fisica_id)
-    pending_unions = [item for item in all_unions if item.estado != "RECIBIDA"]
+    pending_unions = [item for item in all_unions if item.estado != "RECIBIDA" and item.actor_id == actor_id]
     pending = [_union_payload(item) for item in pending_unions]
     if consulted_code is not None:
         for payload, item in zip(pending, pending_unions):
@@ -646,7 +661,7 @@ def _pending_union_state(session, actor_id):
     This intentionally does not join live returnable units or receipt history:
     a pending recovery must not materialize the legacy catalogue.
     """
-    _mesa_actor(session, actor_id)
+    require_return_actor(session, actor_id)
     unions = session.scalars(
         select(ScmMesaRetornoUnion)
         .options(
@@ -658,7 +673,7 @@ def _pending_union_state(session, actor_id):
             selectinload(ScmMesaRetornoUnion.origenes)
             .selectinload(ScmMesaRetornoOrigen.unidad_fisica),
         )
-        .where(ScmMesaRetornoUnion.estado != "RECIBIDA")
+        .where(ScmMesaRetornoUnion.estado != "RECIBIDA", ScmMesaRetornoUnion.actor_id == actor_id)
         .order_by(
             ScmMesaRetornoUnion.created_at.desc(),
             ScmMesaRetornoUnion.ciclo.desc(),
@@ -706,7 +721,7 @@ def _receipt_payload(receipt, *, aliases=None, can_reprint):
 
 def _historical_receipts_state(session, actor_id, *, page, per_page):
     """Read a bounded receipt page and compare it to the current cycle in SQL."""
-    _mesa_actor(session, actor_id)
+    require_return_actor(session, actor_id)
     rows = session.scalars(
         select(ScmMesaRetornoRecibo)
         .options(
@@ -772,10 +787,15 @@ def vista_state(session, actor_id, consultado=None, *, vista=None, page=1, per_p
 
 
 def label(session, actor_id, codigo):
-    _mesa_actor(session, actor_id)
+    require_return_actor(session, actor_id)
     code = _text(codigo, "codigo")
     pending = session.scalar(select(ScmMesaRetornoUnion).where(ScmMesaRetornoUnion.codigo == code).order_by(ScmMesaRetornoUnion.ciclo.desc()))
     if pending is not None:
+        if pending.estado != "RECIBIDA" and pending.actor_id != actor_id:
+            raise ScmServiceError(
+                "RETURN_OTHER_STATION", "La etiqueta de esta unión pendiente corresponde a la estación que la creó.",
+                status_code=409,
+            )
         latest_receipt = session.scalar(select(ScmMesaRetornoRecibo).where(
             ScmMesaRetornoRecibo.union_id == pending.id,
         ).order_by(ScmMesaRetornoRecibo.created_at.desc()).limit(1))
@@ -811,9 +831,9 @@ def label(session, actor_id, codigo):
 
 
 def _create_union(session, actor_id, station_id, data, operation_id):
-    actor = _mesa_actor(session, actor_id)
+    actor = require_return_actor(session, actor_id)
     acquire_kg_productive_write_lock(session)
-    station_value = _assert_station(session, station_id)
+    station_value = _assert_station(session, station_id, actor)
     origins = _origin_items(data)
     if len(origins) < 2:
         raise ScmServiceError("ORIGINS_REQUIRED", "Escanea al menos dos mangas para unirlas.", status_code=422)
@@ -909,9 +929,9 @@ def _capture_values(data, union):
 
 
 def _receive(session, actor_id, station_id, data, operation_id):
-    actor = _mesa_actor(session, actor_id)
+    actor = require_return_actor(session, actor_id)
     acquire_kg_productive_write_lock(session)
-    station_value = _assert_station(session, station_id)
+    station_value = _assert_station(session, station_id, actor)
     code = _text(data.get("codigo") or data.get("code") or data.get("codigo_retorno"), "codigo")
     label_id = _source_label_id(data)
     union = session.scalar(select(ScmMesaRetornoUnion).where(ScmMesaRetornoUnion.codigo == code).order_by(ScmMesaRetornoUnion.ciclo.desc()).with_for_update())
@@ -933,6 +953,13 @@ def _receive(session, actor_id, station_id, data, operation_id):
     marker.codigo = code
     capture_target = union if union is not None else marker
     token, base, measured, gross, tare, net, captured_at = _capture_values(data, capture_target)
+    capture = data["captura"]
+    reading_id = capture.get("reading_id")
+    if actor.codigo == "ESTACION-1-INV" and (
+        base != "NT" or capture.get("source") != "PESAJE-PLANTA-01/shared-read-only"
+        or not isinstance(reading_id, str) or not reading_id.strip() or len(reading_id) > 160
+    ):
+        raise ScmServiceError("CAPTURE_INVALID", "Retornos de Estación 1 requiere un neto identificado por la balanza de Producción.", status_code=422)
     if data.get("net_kg") is not None and _decimal(data.get("net_kg"), "net_kg", positive=True) != net:
         raise ScmServiceError("CAPTURE_WEIGHT_CONFLICT", "net_kg no coincide con la captura atestada.", status_code=409)
     op_id, replay, status = _operation(session, operation_id, "POST /receive", actor.id,
@@ -1023,7 +1050,7 @@ def _receive(session, actor_id, station_id, data, operation_id):
     unit.version += 1
     union.estado, union.bruto_kg, union.tara_kg, union.neto_kg = "RECIBIDA", gross, tare, net
     union.captura_token, union.captura_base, union.captura_at = token, base, captured_at
-    union.captura_reading_id = str(data.get("reading_id") or capture_id(token))
+    union.captura_reading_id = str(reading_id or data.get("reading_id") or capture_id(token))
     union.captura_payload_hash = _hash(data.get("captura"))
     union.movimiento_id, union.existencia_id = movement.id, existence.id
     for origin in union.origenes:
