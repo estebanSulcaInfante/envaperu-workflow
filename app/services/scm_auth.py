@@ -121,6 +121,22 @@ def _authorize_request(actor):
     path = request.path
     method = request.method
 
+    station_access_path = (
+        path == "/api/scm/estaciones/accesos"
+        or (
+            path.startswith("/api/scm/estaciones/")
+            and path.endswith("/accesos")
+        )
+    )
+    if station_access_path and not actor.tiene_capacidad(
+        "AUTORIZACION_SCM_ADMINISTRAR"
+    ):
+        return _error(
+            "CAPABILITY_REQUIRED",
+            "Esta acción requiere administrar autorizaciones SCM.",
+            403,
+        )
+
     if path.startswith((
         "/api/catalogo/roles-operativos",
         "/api/catalogo/capacidades",

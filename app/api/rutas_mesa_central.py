@@ -12,6 +12,7 @@ from app.extensions import db
 from app.models.estacion_pesaje import EstacionPesaje
 from app.models.trabajador import Trabajador
 from app.services.scm_service_support import ScmServiceError
+from app.services.scm_station_access_service import get_station_access
 
 
 mesa_bp = Blueprint("mesa_central", __name__)
@@ -187,6 +188,11 @@ def mesa_operation(operation):
     from app.services import scm_mesa_returns as returns
 
     path = "/" + operation
+    if request.method == "GET" and path == "/accesos":
+        return jsonify(get_station_access(
+            db.session,
+            station_id=g.mesa_station_identity.replace("ESTACION-", "E"),
+        ))
     if g.mesa_station_identity == "ESTACION-1" and not _e1_inventory_route_allowed(path, request.method):
         return_read = request.method == "GET" and (
             path == "/state" or re.fullmatch(r"/retornos/etiqueta/[^/]+", path)

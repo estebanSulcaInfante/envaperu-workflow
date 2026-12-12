@@ -205,6 +205,7 @@ from app.models.estacion_pesaje import (
     EstacionReporteAvanceRecepcion,
     EstacionAvanceProduccion,
 )
+from app.models.scm_estacion_acceso import ScmEstacionAcceso
 from app.models.legacy_pesaje import (
     EstacionComandoPiloto,
     EstacionCierreOpLegacy,

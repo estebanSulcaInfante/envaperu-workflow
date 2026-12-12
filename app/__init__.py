@@ -58,7 +58,7 @@ def create_app():
     # --- IMPORTAR MODELOS ---
     # Es crucial importar los modelos aquí para que SQLAlchemy los registre
     # antes de que cualquier blueprint intente usarlos.
-    from app.models import correlativo_catalogo, orden, lote, materiales, recetas, producto, registro, control_peso, scm_catalogos, scm_recepcion, scm_ot, scm_inventory, scm_warehouse, scm_internal_supply, scm_assembly_execution, scm_reproceso, scm_product_onboarding, trabajador, maquina, estacion_pesaje, legacy_pesaje, scm_postpesaje_reprint, scm_quality, scm_mesa_inventory, scm_inventario_inicial
+    from app.models import correlativo_catalogo, orden, lote, materiales, recetas, producto, registro, control_peso, scm_catalogos, scm_recepcion, scm_ot, scm_inventory, scm_warehouse, scm_internal_supply, scm_assembly_execution, scm_reproceso, scm_product_onboarding, trabajador, maquina, estacion_pesaje, scm_estacion_acceso, legacy_pesaje, scm_postpesaje_reprint, scm_quality, scm_mesa_inventory, scm_inventario_inicial
 
     # --- REGISTRO DE RUTAS ---
     from app.api.rutas_produccion import produccion_bp
@@ -68,6 +68,7 @@ def create_app():
     from app.api.rutas_trabajadores import rutas_trabajadores
     from app.api.rutas_maquinas import rutas_maquinas
     from app.api.rutas_scm import scm_bp
+    from app.api.rutas_scm_estaciones_accesos import station_access_bp
     from app.api.rutas_scm_personal_agent import scm_personal_agent_bp
     from app.api.rutas_scm_assistant import scm_assistant_bp
     from app.api.rutas_scm_packaging_reads import scm_packaging_reads_bp
@@ -90,6 +91,7 @@ def create_app():
     app.register_blueprint(rutas_trabajadores)
     app.register_blueprint(rutas_maquinas)
     app.register_blueprint(scm_bp, url_prefix='/api/scm/v1')
+    app.register_blueprint(station_access_bp, url_prefix='/api/scm')
     app.register_blueprint(scm_personal_agent_bp, url_prefix='/api/scm/v1')
     app.register_blueprint(scm_assistant_bp, url_prefix='/api/scm/v1')
     app.register_blueprint(scm_packaging_reads_bp, url_prefix='/api/scm/v1')
